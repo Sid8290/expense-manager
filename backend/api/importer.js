@@ -236,12 +236,13 @@ function record(section, { index, id, label, outcome, reason, conflict = false }
 }
 
 // The three table names are constants, never user input.
-async function databaseCounts() {
+// Counts only the importing user's own records.
+async function databaseCounts(userId) {
   const { rows } = await db.query(`
-    SELECT (SELECT COUNT(*) FROM accounts) AS accounts,
-           (SELECT COUNT(*) FROM categories) AS categories,
-           (SELECT COUNT(*) FROM transactions) AS transactions
-  `);
+    SELECT (SELECT COUNT(*) FROM accounts WHERE user_id = $1) AS accounts,
+           (SELECT COUNT(*) FROM categories WHERE user_id = $1) AS categories,
+           (SELECT COUNT(*) FROM transactions WHERE user_id = $1) AS transactions
+  `, [userId]);
   return { accounts: rows[0].accounts, categories: rows[0].categories, transactions: rows[0].transactions };
 }
 
@@ -249,13 +250,17 @@ async function databaseCounts() {
 // The import itself (runs inside one PostgreSQL transaction)
 // ---------------------------------------------------------------------------
 
-async function planAndWrite(data) {
-  // Imports run one at a time. The lock is released at COMMIT/ROLLBACK, and a
-  // second import waits here, then plans against what the first one saved.
-  await db.query('SELECT pg_advisory_xact_lock($1)', [IMPORT_LOCK_ID]);
+//
+// Everything is read and written for ONE user (`userId`, the logged-in user):
+// an import can never see, match or change another user's records.
+async function planAndWrite(userId, data) {
+  // Imports of the same user run one at a time (different users do not wait for
+  // each other). The lock is released at COMMIT/ROLLBACK, and a second import
+  // waits here, then plans against what the first one saved.
+  await db.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [IMPORT_LOCK_ID, userId]);
 
   const sections = { accounts: newSection(), categories: newSection(), transactions: newSection() };
-  const before = await databaseCounts();
+  const before = await databaseCounts(userId);
 
   // What the old transactions use. An unused old default is not imported, but a
   // default that transactions refer to must be, or those transactions would
@@ -311,7 +316,7 @@ async function planAndWrite(data) {
     }
 
     const existing = (await db.query(
-      'SELECT id, name, type, balance_minor FROM accounts WHERE id = $1', [input.id]
+      'SELECT id, name, type, balance_minor FROM accounts WHERE user_id = $1 AND id = $2', [userId, input.id]
     )).rows[0];
     if (existing) {
       const identical = existing.name.toLowerCase() === input.name.toLowerCase()
@@ -324,12 +329,12 @@ async function planAndWrite(data) {
       accountState.set(input.id, 'rejected');
       return record(accountSection, { ...item, outcome: REJECTED, conflict: true, reason: 'An account with this id already exists in the database with different data. It was not changed.' });
     }
-    if (await accounts.nameTaken(input.name)) {
+    if (await accounts.nameTaken(userId, input.name)) {
       accountState.set(input.id, 'rejected');
       return record(accountSection, { ...item, outcome: REJECTED, conflict: true, reason: `Another account in the database is already named "${input.name}". Rename one of them and import again.` });
     }
 
-    await accounts.insertAccount(input);
+    await accounts.insertAccount(userId, input);
     accountState.set(input.id, 'ok');
     written.accounts.push(input);
     return record(accountSection, { ...item, outcome: IMPORTED });
@@ -364,14 +369,14 @@ async function planAndWrite(data) {
     }
 
     // A category's identity in the old app is its type and name (ignoring case).
-    const sameType = await db.query('SELECT id, name FROM categories WHERE type = $1', [input.type]);
+    const sameType = await db.query('SELECT id, name FROM categories WHERE user_id = $1 AND type = $2', [userId, input.type]);
     const existing = sameType.rows.find(row => row.name.toLowerCase() === input.name.toLowerCase());
     if (existing) {
       categoryIds.set(key, existing.id);
       return record(categorySection, { ...item, outcome: DUPLICATE_DATABASE, reason: 'A category with this name and type is already in the database.' });
     }
 
-    const id = await categories.insertCategory(input);
+    const id = await categories.insertCategory(userId, input);
     categoryIds.set(key, id);
     written.categories.push({ id, ...input });
     return record(categorySection, { ...item, outcome: IMPORTED });
@@ -426,7 +431,7 @@ async function planAndWrite(data) {
       });
     }
 
-    const check = await validated(() => transactions.readBody({
+    const check = await validated(() => transactions.readBody(userId, {
       id: raw.id,
       type: raw.type,
       description: raw.description,
@@ -444,8 +449,8 @@ async function planAndWrite(data) {
 
     const existing = (await db.query(
       `SELECT id, type, description, category_id, account_id, amount_minor, note, date, created_at
-       FROM transactions WHERE id = $1`,
-      [input.id]
+       FROM transactions WHERE user_id = $1 AND id = $2`,
+      [userId, input.id]
     )).rows[0];
     if (existing) {
       const identical = existing.type === input.type
@@ -462,13 +467,13 @@ async function planAndWrite(data) {
       return record(txSection, { ...item, outcome: REJECTED, conflict: true, reason: 'A transaction with this id already exists in the database with different data. It was not changed.' });
     }
 
-    await transactions.insertTransaction(input);
+    await transactions.insertTransaction(userId, input);
     written.transactions.push(input);
     return record(txSection, { ...item, outcome: IMPORTED });
   });
 
   // ---- 4. read everything back --------------------------------------------
-  const verification = await verifyWritten(written);
+  const verification = await verifyWritten(userId, written);
 
   const rejectedTotal = ENTITIES.reduce((sum, name) => {
     const c = sections[name].counts;
@@ -493,7 +498,7 @@ async function planAndWrite(data) {
     },
     verification,
     databaseBefore: before,
-    databaseAfter: await databaseCounts()
+    databaseAfter: await databaseCounts(userId)
   };
 }
 
@@ -508,7 +513,7 @@ function isOldDefaultCategory(record) {
 
 // Reads every record this import wrote back out of the database and compares
 // it with what was meant to be written. A mismatch aborts the whole import.
-async function verifyWritten(written) {
+async function verifyWritten(userId, written) {
   let checked = 0;
 
   const expect = (condition, what) => {
@@ -517,18 +522,18 @@ async function verifyWritten(written) {
   };
 
   for (const input of written.accounts) {
-    const row = (await db.query('SELECT name, type, balance_minor FROM accounts WHERE id = $1', [input.id])).rows[0];
+    const row = (await db.query('SELECT name, type, balance_minor FROM accounts WHERE user_id = $1 AND id = $2', [userId, input.id])).rows[0];
     expect(row && row.name === input.name && row.type === input.type && row.balance_minor === toMinor(input.balance), 'an account');
   }
   for (const input of written.categories) {
-    const row = (await db.query('SELECT name, type FROM categories WHERE id = $1', [input.id])).rows[0];
+    const row = (await db.query('SELECT name, type FROM categories WHERE user_id = $1 AND id = $2', [userId, input.id])).rows[0];
     expect(row && row.name === input.name && row.type === input.type, 'a category');
   }
   for (const input of written.transactions) {
     const row = (await db.query(
       `SELECT type, description, category_id, account_id, amount_minor, note, date, created_at
-       FROM transactions WHERE id = $1`,
-      [input.id]
+       FROM transactions WHERE user_id = $1 AND id = $2`,
+      [userId, input.id]
     )).rows[0];
     expect(
       row
@@ -550,12 +555,12 @@ async function verifyWritten(written) {
 // Route handlers
 // ---------------------------------------------------------------------------
 
-async function run(body, commit) {
+async function run(userId, body, commit) {
   checkEnvelope(body);
 
   let result;
   try {
-    result = await db.runInTransaction(() => planAndWrite(body.data), { dryRun: !commit });
+    result = await db.runInTransaction(() => planAndWrite(userId, body.data), { dryRun: !commit });
   } catch (error) {
     // Details stay in the server console (they never contain the records).
     console.error(`Import ${commit ? 'failed' : 'preview failed'}:`, error.message);
@@ -571,17 +576,17 @@ async function run(body, commit) {
   return ok({ mode: commit ? 'import' : 'preview', ...result });
 }
 
-async function preview({ body }) {
-  return run(body, false);
+async function preview({ req, body }) {
+  return run(req.user.id, body, false);
 }
 
 // The real import needs an explicit "confirm": true so that it can never be
 // started by accident (for example by repeating a preview request).
-async function commit({ body }) {
+async function commit({ req, body }) {
   if (body.confirm !== true) {
     throw new ApiError(400, 'CONFIRMATION_REQUIRED', 'Send "confirm": true to start the import.');
   }
-  return run(body, true);
+  return run(req.user.id, body, true);
 }
 
 // The import routes accept much larger bodies than the 64 KB default.

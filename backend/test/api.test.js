@@ -17,6 +17,8 @@ const db = require('../db');
 const errors = require('../db-errors');
 const { createServer, toApiError } = require('../server');
 const { TEST_URL, createTestSchema, admin } = require('./helpers/pg-test-db');
+const { registerUser } = require('./helpers/auth');
+
 
 // All tests in this file use one throw-away schema. The application_name lets a
 // test drop THIS file's connections without touching other test files'.
@@ -29,6 +31,7 @@ function connectionOptions(schema = testSchema) {
 
 let server;
 let port;
+let me; // the logged-in test user: { user, headers, ... }
 
 function listen() {
   server = createServer();
@@ -51,6 +54,7 @@ before(async () => {
   testSchema = await createTestSchema();
   await db.initDatabase(connectionOptions());
   await listen();
+  me = await registerUser(port);
 });
 
 after(async () => {
@@ -73,7 +77,8 @@ beforeEach(async () => {
 function call(method, urlPath, body, { headers = {}, raw } = {}) {
   return new Promise((resolve, reject) => {
     const payload = raw !== undefined ? raw : body === undefined ? undefined : JSON.stringify(body);
-    const sendHeaders = { ...headers };
+    // Requests are sent as the logged-in test user unless a test passes its own headers.
+    const sendHeaders = { ...me.headers, ...headers };
     if (payload !== undefined) {
       if (!Object.keys(sendHeaders).some(name => name.toLowerCase() === 'content-type')) {
         sendHeaders['Content-Type'] = 'application/json';
@@ -725,14 +730,14 @@ describe('request handling', () => {
 
 describe('database constraints', () => {
   const insertAccount = () =>
-    db.query("INSERT INTO accounts (id, name, type, balance_minor) VALUES ('a1', 'Cash', 'cash', 0)");
+    db.query("INSERT INTO accounts (user_id, id, name, type, balance_minor) VALUES ($1, 'a1', 'Cash', 'cash', 0)", [me.user.id]);
   const insertCategory = async type =>
-    (await db.query('INSERT INTO categories (name, type) VALUES ($1, $2) RETURNING id', [`c-${type}`, type])).rows[0].id;
+    (await db.query('INSERT INTO categories (user_id, name, type) VALUES ($1, $2, $3) RETURNING id', [me.user.id, `c-${type}`, type])).rows[0].id;
   const insertTxn = (overrides = {}) => {
     const row = { id: 't1', type: 'income', description: 'd', category_id: 0, account_id: 'a1', amount_minor: 100, note: '', date: '2025-01-01', created_at: 1, ...overrides };
     return db.query(
-      'INSERT INTO transactions (id, type, description, category_id, account_id, amount_minor, note, date, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
-      [row.id, row.type, row.description, row.category_id, row.account_id, row.amount_minor, row.note, row.date, row.created_at]
+      'INSERT INTO transactions (user_id, id, type, description, category_id, account_id, amount_minor, note, date, created_at) VALUES ($10, $1, $2, $3, $4, $5, $6, $7, $8, $9)',
+      [row.id, row.type, row.description, row.category_id, row.account_id, row.amount_minor, row.note, row.date, row.created_at, me.user.id]
     );
   };
   // Asserts that the database refuses with the given SQLSTATE code.
@@ -742,7 +747,7 @@ describe('database constraints', () => {
     const { rows } = await db.query(
       `SELECT COUNT(*) AS n FROM pg_constraint WHERE contype = 'f' AND conrelid = 'transactions'::regclass`
     );
-    assert.equal(rows[0].n, 2, 'one foreign key to accounts, one to categories');
+    assert.equal(rows[0].n, 3, 'one foreign key to users, one to accounts, one to categories');
   });
 
   test('a transaction cannot reference a missing account or category', async () => {
@@ -777,9 +782,9 @@ describe('database constraints', () => {
     await refuses(insertTxn({ category_id: category, amount_minor: -5 }), '23514');
     await refuses(insertTxn({ category_id: category, date: 'yesterday' }), '23514');
     await refuses(insertTxn({ category_id: category, description: '' }), '23514');
-    await refuses(db.query("INSERT INTO accounts (id, name, type, balance_minor) VALUES ('a2', 'x', 'wallet', 0)"), '23514');
-    await refuses(db.query("INSERT INTO accounts (id, name, type, balance_minor) VALUES ('a2', 'CASH', 'cash', 0)"), '23505');
-    await refuses(db.query("INSERT INTO categories (name, type) VALUES ('C-INCOME', 'income')"), '23505');
+    await refuses(db.query("INSERT INTO accounts (user_id, id, name, type, balance_minor) VALUES ($1, 'a2', 'x', 'wallet', 0)", [me.user.id]), '23514');
+    await refuses(db.query("INSERT INTO accounts (user_id, id, name, type, balance_minor) VALUES ($1, 'a2', 'CASH', 'cash', 0)", [me.user.id]), '23505');
+    await refuses(db.query("INSERT INTO categories (user_id, name, type) VALUES ($1, 'C-INCOME', 'income')", [me.user.id]), '23505');
   });
 });
 

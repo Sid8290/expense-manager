@@ -81,62 +81,19 @@
         <div class="settings-grid">
           <div class="card">
             <h3>Information</h3>
-            <p id="info-name">Name: Siddharth Jain</p>
-            <p id="info-email">Email: Sid@example.com</p>
+            <p id="info-name">Name:</p>
+            <p id="info-email">Email:</p>
           </div>
 
           <div class="settings-form-container">
-            <h3>Update Account Information</h3>
+            <h3>Your Account</h3>
 
-            <form class="update-account-form">
-              <label for="update-name">Name:</label>
-              <input
-                type="text"
-                id="update-name"
-                maxlength="50"
-                placeholder="Type your name"
-              />
+            <p class="form-note">
+              Your name and email come from the account you registered with.
+              Changing them, or the password, is not available yet.
+            </p>
 
-              <label for="update-email">Update Email:</label>
-              <input
-                type="email"
-                id="update-email"
-                placeholder="Type your new email"
-              />
-
-              <label for="current-password">Current Password:</label>
-              <input
-                type="password"
-                id="current-password"
-                autocomplete="off"
-                placeholder="Type your current password"
-              />
-
-              <label for="new-password">New Password:</label>
-              <input
-                type="password"
-                id="new-password"
-                autocomplete="off"
-                placeholder="Type your new password"
-              />
-
-              <label for="confirm-password">Confirm New Password:</label>
-              <input
-                type="password"
-                id="confirm-password"
-                autocomplete="off"
-                placeholder="Confirm your new password"
-              />
-
-              <p class="form-note">
-                Only the name and email are saved. The password fields are for
-                display only because this app has no login.
-              </p>
-
-              <button type="submit">Update Account Settings</button>
-
-              <p class="form-message" role="status"></p>
-            </form>
+            <button type="button" id="settings-logout">Log out</button>
           </div>
         </div>
       </section>

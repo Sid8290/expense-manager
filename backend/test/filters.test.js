@@ -14,15 +14,18 @@ const http = require('node:http');
 const db = require('../db');
 const { createServer } = require('../server');
 const { TEST_URL, createTestSchema } = require('./helpers/pg-test-db');
+const { registerUser } = require('./helpers/auth');
+
 
 let testSchema;
 let server;
 let port;
+let me; // the logged-in test user
 
 function call(method, urlPath, body) {
   return new Promise((resolve, reject) => {
     const payload = body === undefined ? undefined : JSON.stringify(body);
-    const headers = payload === undefined ? {} : { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) };
+    const headers = payload === undefined ? { ...me.headers } : { ...me.headers, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) };
     const req = http.request({ host: '127.0.0.1', port, method, path: urlPath, headers, agent: false }, res => {
       const chunks = [];
       res.on('data', chunk => chunks.push(chunk));
@@ -71,6 +74,7 @@ before(async () => {
   server = createServer();
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   port = server.address().port;
+  me = await registerUser(port);
 
   const post = async (url, body) => {
     const response = await call('POST', url, body);
@@ -417,9 +421,9 @@ describe('GET /api/summary', () => {
 describe('larger data', () => {
   test('5,000 rows: filtered pages and the summary are correct and quick', async () => {
     await db.query(`
-      INSERT INTO transactions (id, type, description, category_id, account_id, amount_minor, note, date, created_at)
-      SELECT 'bulk' || n, 'expense', 'Bulk item ' || n, $1, 'cash', 100 + n % 50, '', '2024-06-' || lpad(((n % 28) + 1)::text, 2, '0'), n
-      FROM generate_series(1, 5000) AS n`, [cat.Food]);
+      INSERT INTO transactions (user_id, id, type, description, category_id, account_id, amount_minor, note, date, created_at)
+      SELECT $2::uuid, 'bulk' || n, 'expense', 'Bulk item ' || n, $1, 'cash', 100 + n % 50, '', '2024-06-' || lpad(((n % 28) + 1)::text, 2, '0'), n
+      FROM generate_series(1, 5000) AS n`, [cat.Food, me.user.id]);
 
     const started = Date.now();
     const page = await list({ search: 'bulk item 49', limit: 25, offset: 25 });

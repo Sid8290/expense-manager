@@ -22,12 +22,18 @@ const { createLegacyDb } = require('./helpers/legacy-sqlite');
 const TOOL = path.join(__dirname, '..', 'tools', 'sqlite-to-postgres.js');
 let tmp;
 let testSchema;
+let ownerId; // the registered user the data is migrated into
+const OWNER_EMAIL = 'owner@example.test';
 let fileCounter = 0;
 
 before(async () => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'expense-migration-test-'));
   testSchema = await createTestSchema();
   await db.initDatabase({ connectionString: TEST_URL, schema: testSchema.schema });
+  const { rows } = await db.query(
+    `INSERT INTO users (name, email, password_hash) VALUES ('Owner', $1, 'not-a-real-hash') RETURNING id`, [OWNER_EMAIL]
+  );
+  ownerId = rows[0].id;
 });
 
 after(async () => {
@@ -79,12 +85,12 @@ const counts = async () => {
 const dump = async () => ({
   accounts: (await db.query('SELECT id, name, type, balance_minor FROM accounts ORDER BY seq')).rows,
   categories: (await db.query('SELECT id, name, type FROM categories ORDER BY id')).rows,
-  transactions: (await db.query('SELECT * FROM transactions ORDER BY seq')).rows
+  transactions: (await db.query('SELECT * FROM transactions ORDER BY seq').then(r => ({ rows: r.rows.map(({ user_id, ...rest }) => rest) }))).rows
 });
 
 const described = report => report.conflicts.map(c => `${c.entity} ${c.id}: ${c.reason}`).join('\n');
-const apply = file => migrate({ sourcePath: file, apply: true });
-const preview = file => migrate({ sourcePath: file });
+const apply = file => migrate({ sourcePath: file, userEmail: OWNER_EMAIL, apply: true });
+const preview = file => migrate({ sourcePath: file, userEmail: OWNER_EMAIL });
 
 // ---------------------------------------------------------------------------
 // Preview, apply, accuracy
@@ -143,7 +149,7 @@ describe('apply', () => {
 
     const { rows } = await db.query(`
       SELECT a.id, a.balance_minor + COALESCE(SUM(CASE t.type WHEN 'income' THEN t.amount_minor ELSE -t.amount_minor END), 0)::bigint AS current_minor
-      FROM accounts a LEFT JOIN transactions t ON t.account_id = a.id GROUP BY a.id ORDER BY a.id`);
+      FROM accounts a LEFT JOIN transactions t ON t.user_id = a.user_id AND t.account_id = a.id GROUP BY a.user_id, a.id ORDER BY a.id`);
     assert.deepEqual(rows.map(r => [r.id, Number(r.current_minor)]), [
       ['acc-bank', 50000000 + 100000000000 - 7 - 7],
       ['acc-cash', 10000 - 1 - 1999],
@@ -160,7 +166,7 @@ describe('apply', () => {
 
   test('categories created afterwards do not reuse the copied ids', async () => {
     await apply(createLegacyDb(newFile(), legacyData()));
-    const { rows } = await db.query("INSERT INTO categories (name, type) VALUES ('Brand new', 'expense') RETURNING id");
+    const { rows } = await db.query(`INSERT INTO categories (user_id, name, type) VALUES ('${ownerId}', 'Brand new', 'expense') RETURNING id`);
     assert.ok(rows[0].id > 5, `new id ${rows[0].id} is above the highest copied id`);
   });
 
@@ -223,16 +229,16 @@ describe('duplicates and conflicts', () => {
 
   const conflictCases = [
     ['an account id with different data', async () => {
-      await db.query("INSERT INTO accounts (id, name, type, balance_minor) VALUES ('acc-cash', 'Cash', 'cash', 999)");
+      await db.query(`INSERT INTO accounts (user_id, id, name, type, balance_minor) VALUES ('${ownerId}', 'acc-cash', 'Cash', 'cash', 999)`);
     }, /account acc-cash/],
     ['an account name used by another id (any letter case)', async () => {
-      await db.query("INSERT INTO accounts (id, name, type, balance_minor) VALUES ('other', 'CASH', 'cash', 10000)");
+      await db.query(`INSERT INTO accounts (user_id, id, name, type, balance_minor) VALUES ('${ownerId}', 'other', 'CASH', 'cash', 10000)`);
     }, /already named "Cash"/],
     ['a category id used by a different category', async () => {
-      await db.query("INSERT INTO categories (id, name, type) OVERRIDING SYSTEM VALUE VALUES (1, 'Something else', 'expense')");
+      await db.query(`INSERT INTO categories (user_id, id, name, type) OVERRIDING SYSTEM VALUE VALUES ('${ownerId}', 1, 'Something else', 'expense')`);
     }, /category 1/],
     ['a category name that exists with another id', async () => {
-      await db.query("INSERT INTO categories (id, name, type) OVERRIDING SYSTEM VALUE VALUES (77, 'groceries', 'expense')");
+      await db.query(`INSERT INTO categories (user_id, id, name, type) OVERRIDING SYSTEM VALUE VALUES ('${ownerId}', 77, 'groceries', 'expense')`);
     }, /already exists with a different id \(77\)/]
   ];
   for (const [name, setup, expected] of conflictCases) {
@@ -360,6 +366,71 @@ describe('source validation', () => {
 // The command line
 // ---------------------------------------------------------------------------
 
+describe('several users (Part 6)', () => {
+  test('needs a registered, active user: it never creates one or guesses', async () => {
+    const file = createLegacyDb(newFile(), legacyData());
+    await assert.rejects(migrate({ sourcePath: file, userEmail: 'nobody@example.test', apply: true }), /No active registered user/);
+    await assert.rejects(migrate({ sourcePath: file, apply: true }), /No destination user/);
+    assert.deepEqual(await counts(), { accounts: 0, categories: 0, transactions: 0 });
+  });
+
+  test('copies into the chosen user only, and another user\'s data is never touched', async () => {
+    const other = (await db.query(
+      `INSERT INTO users (name, email, password_hash) VALUES ('Other', 'other@example.test', 'h') RETURNING id`
+    )).rows[0].id;
+    await db.query(`INSERT INTO accounts (user_id, id, name, type, balance_minor) VALUES ($1, 'acc-cash', 'Cash', 'cash', 1)`, [other]);
+    const before = (await db.query('SELECT * FROM accounts WHERE user_id = $1', [other])).rows;
+
+    const file = createLegacyDb(newFile(), legacyData());
+    const report = await apply(file);
+    assert.equal(report.status, 'migrated', 'the same account id and name under another user is not a conflict');
+
+    assert.deepEqual((await db.query('SELECT * FROM accounts WHERE user_id = $1', [other])).rows, before);
+    assert.equal((await db.query('SELECT COUNT(*) AS n FROM accounts WHERE user_id = $1', [ownerId])).rows[0].n, 3);
+    await db.query('DELETE FROM accounts WHERE user_id = $1', [other]);
+    await db.query('DELETE FROM users WHERE id = $1', [other]);
+  });
+
+  test('a category number already used by another user gets a new number, transactions follow it, and a re-run changes nothing', async () => {
+    const other = (await db.query(
+      `INSERT INTO users (name, email, password_hash) VALUES ('Other', 'other2@example.test', 'h') RETURNING id`
+    )).rows[0].id;
+    // The legacy data uses category numbers 1, 2 and 5; take 1 and 2 for the other user.
+    await db.query(
+      `INSERT INTO categories (user_id, id, name, type) OVERRIDING SYSTEM VALUE VALUES ($1, 1, 'Their expense', 'expense'), ($1, 2, 'Their income', 'income')`,
+      [other]
+    );
+    await db.query(`SELECT setval(pg_get_serial_sequence('categories', 'id'), (SELECT MAX(id) FROM categories))`);
+
+    const file = createLegacyDb(newFile(), legacyData());
+    const first = await apply(file);
+    assert.equal(first.status, 'migrated', described(first));
+
+    const mine = (await db.query('SELECT id, name FROM categories WHERE user_id = $1 ORDER BY name', [ownerId])).rows;
+    assert.deepEqual(mine.map(c => c.name), ['Groceries', 'Other', 'Salary']);
+    assert.equal(mine.find(c => c.name === 'Other').id, 5, 'a free number is kept');
+    assert.ok(![1, 2].includes(mine.find(c => c.name === 'Groceries').id), 'a taken number is not reused');
+
+    const joined = (await db.query(
+      `SELECT t.id, c.name FROM transactions t JOIN categories c ON c.user_id = t.user_id AND c.id = t.category_id
+       WHERE t.user_id = $1 ORDER BY t.id`, [ownerId]
+    )).rows;
+    assert.deepEqual(joined.map(r => [r.id, r.name]), [
+      ['txn-a', 'Groceries'], ['txn-b', 'Salary'], ['txn-c', 'Other'], ['txn-d', 'Groceries'], ['txn-e', 'Groceries']
+    ]);
+    const theirs = (await db.query('SELECT id, name FROM categories WHERE user_id = $1 ORDER BY id', [other])).rows;
+    assert.deepEqual(theirs, [{ id: 1, name: 'Their expense' }, { id: 2, name: 'Their income' }]);
+
+    const again = await apply(file);
+    assert.equal(again.status, 'already-migrated', described(again));
+    assert.equal((await db.query('SELECT COUNT(*) AS n FROM categories WHERE user_id = $1', [ownerId])).rows[0].n, 3);
+    assert.equal((await db.query('SELECT COUNT(*) AS n FROM transactions WHERE user_id = $1', [ownerId])).rows[0].n, 5);
+
+    await db.query('DELETE FROM categories WHERE user_id = $1', [other]);
+    await db.query('DELETE FROM users WHERE id = $1', [other]);
+  });
+});
+
 describe('command line', () => {
   const run = (args, env = {}) => spawnSync(process.execPath, [TOOL, ...args], {
     encoding: 'utf8',
@@ -378,10 +449,13 @@ describe('command line', () => {
     assert.match(run([], withDatabase()).stderr, /No source given/);
     assert.equal(run([], withDatabase()).status, 1);
     const file = createLegacyDb(newFile(), legacyData());
-    const noUrl = run(['--source', file]);
+    const noUrl = run(['--source', file, '--user-email', OWNER_EMAIL]);
     assert.equal(noUrl.status, 1);
     assert.match(noUrl.stderr, /DATABASE_URL is not set/);
-    assert.match(run(['--source', file, '--wipe'], withDatabase()).stderr, /Unknown option/);
+    assert.match(run(['--source', file, '--user-email', OWNER_EMAIL, '--wipe'], withDatabase()).stderr, /Unknown option/);
+    const noUser = run(['--source', file], withDatabase());
+    assert.equal(noUser.status, 1);
+    assert.match(noUser.stderr, /No destination user given/);
   });
 
   test('default is a preview; --apply saves; a second --apply reports "nothing to do"; the password is never printed', async () => {
@@ -390,18 +464,18 @@ describe('command line', () => {
     const env = withDatabase();
     const secret = new URL(TEST_URL).password;
 
-    const previewRun = run(['--source', file], env);
+    const previewRun = run(['--source', file, '--user-email', OWNER_EMAIL], env);
     assert.equal(previewRun.status, 0, previewRun.stderr);
     assert.match(previewRun.stdout, /Mode:\s+preview/);
     assert.match(previewRun.stdout, /PREVIEW OK/);
     assert.deepEqual(await counts(), { accounts: 0, categories: 0, transactions: 0 });
 
-    const applied = run(['--source', file, '--apply'], env);
+    const applied = run(['--source', file, '--user-email', OWNER_EMAIL, '--apply'], env);
     assert.equal(applied.status, 0, applied.stderr);
     assert.match(applied.stdout, /DONE/);
     assert.deepEqual(await counts(), { accounts: 3, categories: 3, transactions: 5 });
 
-    const again = run(['--source', file, '--apply'], env);
+    const again = run(['--source', file, '--user-email', OWNER_EMAIL, '--apply'], env);
     assert.equal(again.status, 0);
     assert.match(again.stdout, /Nothing to do/);
 
@@ -412,9 +486,9 @@ describe('command line', () => {
   });
 
   test('conflicts exit with code 2 and an explanation', async () => {
-    await db.query("INSERT INTO accounts (id, name, type, balance_minor) VALUES ('acc-cash', 'Cash', 'cash', 999)");
+    await db.query(`INSERT INTO accounts (user_id, id, name, type, balance_minor) VALUES ('${ownerId}', 'acc-cash', 'Cash', 'cash', 999)`);
     const file = createLegacyDb(newFile(), legacyData());
-    const result = run(['--source', file, '--apply'], withDatabase());
+    const result = run(['--source', file, '--user-email', OWNER_EMAIL, '--apply'], withDatabase());
     assert.equal(result.status, 2);
     assert.match(result.stdout, /REFUSED/);
     assert.match(result.stdout, /account acc-cash/);
@@ -422,7 +496,7 @@ describe('command line', () => {
   });
 
   test('a wrong source path exits with code 1 before touching PostgreSQL', () => {
-    const result = run(['--source', path.join(tmp, 'nope.db')], { DATABASE_URL: 'postgres://nobody:secret-pw@127.0.0.1:1/none' });
+    const result = run(['--source', path.join(tmp, 'nope.db'), '--user-email', OWNER_EMAIL], { DATABASE_URL: 'postgres://nobody:secret-pw@127.0.0.1:1/none' });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /does not exist/);
     assert.ok(!result.stdout.includes('secret-pw') && !result.stderr.includes('secret-pw'));
@@ -430,7 +504,7 @@ describe('command line', () => {
 
   test('an unreachable PostgreSQL is a clear error without the password', () => {
     const file = createLegacyDb(newFile(), legacyData());
-    const result = run(['--source', file], { DATABASE_URL: 'postgres://nobody:secret-pw@127.0.0.1:1/none' });
+    const result = run(['--source', file, '--user-email', OWNER_EMAIL], { DATABASE_URL: 'postgres://nobody:secret-pw@127.0.0.1:1/none' });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /Cannot start PostgreSQL/);
     assert.ok(!result.stdout.includes('secret-pw') && !result.stderr.includes('secret-pw'));

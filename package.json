@@ -12,16 +12,26 @@
     "test:filters": "node --env-file-if-exists=.env --test backend/test/filters.test.js",
     "test:migration": "node --env-file-if-exists=.env --test backend/test/sqlite-migration.test.js",
     "test:browser": "node --env-file-if-exists=.env backend/test/browser-check.js",
-    "migrate:sqlite": "node --env-file-if-exists=.env backend/tools/sqlite-to-postgres.js"
+    "migrate:sqlite": "node --env-file-if-exists=.env backend/tools/sqlite-to-postgres.js",
+    "claim-legacy": "node --env-file-if-exists=.env backend/tools/claim-legacy-data.js",
+    "test:auth": "node --env-file-if-exists=.env --test backend/test/auth.test.js backend/test/authorization.test.js backend/test/auth-migration.test.js"
   },
   "engines": {
     "node": ">=22.13.0"
   },
   "dependencies": {
+    "argon2": "^0.45.2",
+    "connect-pg-simple": "^10.0.0",
     "express": "^5.3.0",
+    "express-rate-limit": "^8.7.5",
+    "express-session": "^1.19.0",
+    "helmet": "^8.3.0",
     "pg": "^8.23.1"
   },
   "devDependencies": {
-    "playwright": "^1.64.1"
+    "playwright": "^1.65.1"
+  },
+  "allowScripts": {
+    "argon2@0.45.2": true
   }
 }

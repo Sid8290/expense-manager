@@ -22,6 +22,7 @@ const express = require('express');
 const db = require('./db');
 const { describeConstraintError } = require('./db-errors');
 const { ApiError, ok } = require('./api/common');
+const security = require('./auth/security');
 
 // Everything the static server may serve lives under this folder.
 // FRONTEND_ROOT can be overridden, which the automated tests use.
@@ -104,8 +105,12 @@ function sendTextError(req, res, status, message, extraHeaders = {}) {
 // A handler receives { req, params, body } and returns { status, payload,
 // headers? } (see ok() in api/common.js), or throws an ApiError. It never
 // touches `res`: the code below sends the response.
+//
+// Every handler requires a logged-in user unless it is marked `public = true`
+// (health, and the /api/auth/* endpoints that have to work before login).
 const apiRoutes = {
   '/api/health': { GET: handleHealth },
+  ...require('./api/auth').routes,
   ...require('./api/accounts').routes,
   ...require('./api/categories').routes,
   ...require('./api/transactions').routes,
@@ -134,6 +139,8 @@ async function handleHealth() {
     }
   };
 }
+
+handleHealth.public = true;
 
 // The path part of the URL, taken by hand. We avoid `new URL()` because it
 // treats a request like "//host/x" as a different host.
@@ -269,10 +276,29 @@ function handleError(error, req, res, next) {
 
 // Registers one entry of the route table: a route for each allowed method, then
 // a catch-all for the same path that answers 405 with an Allow header.
-function registerApiRoute(app, pattern, methods) {
+//
+// The middleware for each route runs in this order, and a failure stops the
+// request at that point:
+//   1. rate limit (only the auth endpoints that ask for one)
+//   2. requireAuth  -> 401 (skipped for `public` handlers)
+//   3. CSRF check   -> 403 (POST/PUT/DELETE only)
+//   4. read the JSON body (POST/PUT only)
+//   5. rate limit that needs the body (login, per email)
+//   6. the handler
+// Authentication comes before reading the body, so an anonymous client cannot
+// make the server parse large bodies.
+function registerApiRoute(app, pattern, methods, limiters) {
   for (const [method, handler] of Object.entries(methods)) {
     const needsBody = BODY_METHODS.includes(method);
-    app[method.toLowerCase()](pattern, ...(needsBody ? bodyMiddleware(handler) : []), async (req, res) => {
+    const pick = names => (names || []).map(name => limiters[name]);
+    const chain = [
+      ...pick(handler.rateLimit && handler.rateLimit.before),
+      ...(handler.public ? [] : [security.requireAuth]),
+      ...(CHANGING_METHODS.includes(method) ? [security.csrfProtection] : []),
+      ...(needsBody ? bodyMiddleware(handler) : []),
+      ...pick(handler.rateLimit && handler.rateLimit.after)
+    ];
+    app[method.toLowerCase()](pattern, ...chain, async (req, res) => {
       // Express 5 passes a rejected promise to handleError() for us.
       const result = await handler({ req, params: req.params, body: needsBody ? req.body : undefined });
       sendJson(req, res, result.status, result.payload, result.headers);
@@ -288,8 +314,23 @@ function registerApiRoute(app, pattern, methods) {
 
 // Methods whose body we read. For every other method the body is ignored.
 const BODY_METHODS = ['POST', 'PUT'];
+// Methods that change data. They all need the CSRF token (DELETE has no body).
+const CHANGING_METHODS = ['POST', 'PUT', 'DELETE'];
 
-function createApp() {
+// TRUST_PROXY: how many reverse proxies sit in front of the app (e.g. "1"), so
+// that req.ip and req.secure come from X-Forwarded-* headers. Unset = none.
+function parseTrustProxy(value) {
+  if (/^\d+$/.test(value)) return Number(value);
+  if (value === 'true') return true;
+  if (value === 'false') return false;
+  return value;
+}
+
+// `options` is for the tests (sessionSecret, production, rateLimits, ...);
+// normally everything comes from environment variables (see .env.example).
+// The database must already be initialised: the session store uses its pool.
+function createApp(options = {}) {
+  const config = security.readAuthConfig(options);
   const app = express();
 
   app.disable('x-powered-by');
@@ -297,6 +338,11 @@ function createApp() {
   // Exact matching, like before: "/api/Accounts" and "/api/accounts/" are NOT "/api/accounts".
   app.set('case sensitive routing', true);
   app.set('strict routing', true);
+  if (config.trustProxy !== undefined) app.set('trust proxy', parseTrustProxy(config.trustProxy));
+
+  const limiters = security.createRateLimiters(config);
+  const { middleware: sessionMiddleware, store } = security.createSessionMiddleware(config);
+  app.locals.sessionStore = store;
 
   app.use((req, res, next) => {
     res.on('finish', () => console.log(`${req.method} ${req.url} -> ${res.statusCode}`));
@@ -309,8 +355,13 @@ function createApp() {
     next();
   });
 
+  app.use(security.securityHeaders(config));
+  // Only API requests get (or need) a session. The health check skips it, so it
+  // can still say "database not ready" when the session table is unreachable.
+  app.use('/api', (req, res, next) => (req.path === '/health' ? next() : sessionMiddleware(req, res, next)));
+
   for (const [pattern, methods] of Object.entries(apiRoutes)) {
-    registerApiRoute(app, pattern, methods);
+    registerApiRoute(app, pattern, methods, limiters);
   }
 
   // Anything else under /api/ is a JSON 404 (and its body is not read).
@@ -418,8 +469,11 @@ async function handleStatic(req, res, pathname) {
 
 // The Node http server around the Express app. (The tests create their own
 // instances of this on random ports.)
-function createServer() {
-  return http.createServer(createApp());
+function createServer(options) {
+  const app = createApp(options);
+  const server = http.createServer(app);
+  server.on('close', () => app.locals.sessionStore.close()); // stops the expired-session cleanup timer
+  return server;
 }
 
 function parsePort(value) {
@@ -481,6 +535,15 @@ async function start() {
     await fs.access(path.join(FRONTEND_ROOT, 'index.html'));
   } catch (error) {
     console.error('Cannot find the frontend folder (expected frontend/index.html next to backend/).');
+    process.exitCode = 1;
+    return;
+  }
+
+  // Refuse to start without a usable SESSION_SECRET (checked before anything else is opened).
+  try {
+    security.readAuthConfig();
+  } catch (error) {
+    console.error(error.message);
     process.exitCode = 1;
     return;
   }

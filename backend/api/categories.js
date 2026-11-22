@@ -2,6 +2,9 @@
 
 // /api/categories: create, read, update and delete categories.
 //
+// Every query is scoped to the logged-in user (`userId`): categories are
+// private to their owner, and another user's category id answers 404.
+//
 // The frontend identifies a category by (name, type); the database gives each
 // one a numeric id so that transactions can reference it safely and so a
 // category can be renamed. Names are unique per type, ignoring case.
@@ -21,22 +24,27 @@ function toCategory(row) {
   return { id: row.id, name: row.name, type: row.type };
 }
 
-async function findCategory(id) {
-  const { rows } = id > MAX_CATEGORY_ID ? { rows: [] } : await db.query('SELECT id, name, type FROM categories WHERE id = $1', [id]);
+async function findCategory(userId, id) {
+  const { rows } = id > MAX_CATEGORY_ID
+    ? { rows: [] }
+    : await db.query('SELECT id, name, type FROM categories WHERE user_id = $1 AND id = $2', [userId, id]);
   const row = rows[0];
   if (!row) throw new ApiError(404, 'NOT_FOUND', 'No category with this id.');
   return toCategory(row);
 }
 
-async function countTransactions(categoryId) {
-  const { rows } = await db.query('SELECT COUNT(*) AS n FROM transactions WHERE category_id = $1', [categoryId]);
+async function countTransactions(userId, categoryId) {
+  const { rows } = await db.query(
+    'SELECT COUNT(*) AS n FROM transactions WHERE user_id = $1 AND category_id = $2',
+    [userId, categoryId]
+  );
   return rows[0].n;
 }
 
 // Same idea as accounts.js: also compare with toLowerCase() to match the frontend.
-async function nameTaken(name, type, exceptId) {
+async function nameTaken(userId, name, type, exceptId) {
   const wanted = name.toLowerCase();
-  const { rows } = await db.query('SELECT id, name FROM categories WHERE type = $1', [type]);
+  const { rows } = await db.query('SELECT id, name FROM categories WHERE user_id = $1 AND type = $2', [userId, type]);
   return rows.some(row => row.id !== exceptId && row.name.toLowerCase() === wanted);
 }
 
@@ -52,58 +60,60 @@ function readBody(body) {
   return clean;
 }
 
-async function allCategories() {
-  const { rows } = await db.query('SELECT id, name, type FROM categories ORDER BY id');
+async function allCategories(userId) {
+  const { rows } = await db.query('SELECT id, name, type FROM categories WHERE user_id = $1 ORDER BY id', [userId]);
   return rows.map(toCategory);
 }
 
-async function list() {
-  return ok(await allCategories());
+async function list({ req }) {
+  return ok(await allCategories(req.user.id));
 }
 
 // Writes one category and returns its new numeric id (INSERT ... RETURNING).
 // The caller has already validated it (readBody) and checked that the name is free.
-async function insertCategory(input) {
+async function insertCategory(userId, input) {
   const { rows } = await db.query(
-    'INSERT INTO categories (name, type) VALUES ($1, $2) RETURNING id',
-    [input.name, input.type]
+    'INSERT INTO categories (user_id, name, type) VALUES ($1, $2, $3) RETURNING id',
+    [userId, input.name, input.type]
   );
   return rows[0].id;
 }
 
-async function get({ params }) {
-  return ok(await findCategory(v.numericIdParam(params.id)));
+async function get({ req, params }) {
+  return ok(await findCategory(req.user.id, v.numericIdParam(params.id)));
 }
 
-async function create({ body }) {
+async function create({ req, body }) {
+  const userId = req.user.id;
   const input = readBody(body);
 
   return db.runInTransaction(async () => {
-    if (await nameTaken(input.name, input.type)) {
+    if (await nameTaken(userId, input.name, input.type)) {
       throw new ApiError(409, 'CONFLICT', `The ${input.type} category "${input.name}" already exists.`);
     }
 
-    const id = await insertCategory(input);
+    const id = await insertCategory(userId, input);
 
-    return ok(await findCategory(id), 201, { Location: `/api/categories/${id}` });
+    return ok(await findCategory(userId, id), 201, { Location: `/api/categories/${id}` });
   });
 }
 
 // PUT replaces name and type. Renaming is always allowed (transactions point
 // at the id, so they follow the new name). Changing the TYPE is refused while
 // transactions use the category, because their type must match it.
-async function update({ params, body }) {
+async function update({ req, params, body }) {
+  const userId = req.user.id;
   const id = v.numericIdParam(params.id);
 
   return db.runInTransaction(async () => {
-    const current = await findCategory(id);
+    const current = await findCategory(userId, id);
     const input = readBody(body);
 
-    if (await nameTaken(input.name, input.type, id)) {
+    if (await nameTaken(userId, input.name, input.type, id)) {
       throw new ApiError(409, 'CONFLICT', `The ${input.type} category "${input.name}" already exists.`);
     }
 
-    const used = await countTransactions(id);
+    const used = await countTransactions(userId, id);
     if (used > 0 && input.type !== current.type) {
       throw new ApiError(
         409,
@@ -112,18 +122,22 @@ async function update({ params, body }) {
       );
     }
 
-    await db.query('UPDATE categories SET name = $1, type = $2 WHERE id = $3', [input.name, input.type, id]);
-    return ok(await findCategory(id));
+    await db.query(
+      'UPDATE categories SET name = $1, type = $2 WHERE user_id = $3 AND id = $4',
+      [input.name, input.type, userId, id]
+    );
+    return ok(await findCategory(userId, id));
   });
 }
 
-async function remove({ params }) {
+async function remove({ req, params }) {
+  const userId = req.user.id;
   const id = v.numericIdParam(params.id);
 
   return db.runInTransaction(async () => {
-    const category = await findCategory(id);
+    const category = await findCategory(userId, id);
 
-    const used = await countTransactions(id);
+    const used = await countTransactions(userId, id);
     if (used > 0) {
       throw new ApiError(
         409,
@@ -132,7 +146,7 @@ async function remove({ params }) {
       );
     }
 
-    await db.query('DELETE FROM categories WHERE id = $1', [id]);
+    await db.query('DELETE FROM categories WHERE user_id = $1 AND id = $2', [userId, id]);
     return ok({ id });
   });
 }

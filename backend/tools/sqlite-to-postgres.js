@@ -4,11 +4,14 @@
 // Optional, one-time tool: copies the data of the old SQLite version of this
 // app (backend/data/expense-manager.db) into the PostgreSQL database.
 //
-//   npm run migrate:sqlite -- --source path/to/expense-manager.db            (preview)
-//   npm run migrate:sqlite -- --source path/to/expense-manager.db --apply    (really copy)
+//   npm run migrate:sqlite -- --source path/to/expense-manager.db --user-email you@example.com          (preview)
+//   npm run migrate:sqlite -- --source path/to/expense-manager.db --user-email you@example.com --apply  (really copy)
 //
 // The destination is the database in DATABASE_URL (from the environment or
-// .env). Nothing is assumed: --source is required and DATABASE_URL must be set.
+// .env). Nothing is assumed: --source and --user-email are required and
+// DATABASE_URL must be set. Since Part 6 every record belongs to a user, so the
+// data is copied into the account of an ALREADY REGISTERED user (register first,
+// then run this). It never creates a user and never touches anyone else's data.
 //
 // Safety rules (each one is covered by backend/test/sqlite-migration.test.js):
 //  * The SQLite file is opened READ-ONLY. It is never changed, created or deleted.
@@ -24,7 +27,10 @@
 //  * IDs (account ids, category numbers, transaction ids), amounts (exact whole
 //    paise, never converted through decimals), dates and creation times are
 //    copied as they are, and every copied row is read back and compared before
-//    the transaction is committed.
+//    the transaction is committed. The one exception: category numbers are
+//    shared by all users, so if a source category number is already used by
+//    ANOTHER user's category, the category gets a new number and the copied
+//    transactions are pointed at it.
 //
 // This file is the ONLY place that still uses node:sqlite (a built-in module of
 // Node.js 22.13 or newer, so nothing is installed). It is loaded only when the
@@ -133,19 +139,31 @@ const sameTransaction = (a, b) =>
   && a.account_id === b.account_id && Number(a.amount_minor) === Number(b.amount_minor)
   && a.note === b.note && a.date === b.date && Number(a.created_at) === Number(b.created_at);
 
-async function loadDestination() {
-  const accounts = (await db.query('SELECT id, name, type, balance_minor FROM accounts')).rows;
-  const categories = (await db.query('SELECT id, name, type FROM categories')).rows;
+// Only the destination user's own records.
+async function loadDestination(userId) {
+  const accounts = (await db.query('SELECT id, name, type, balance_minor FROM accounts WHERE user_id = $1', [userId])).rows;
+  const categories = (await db.query('SELECT id, name, type FROM categories WHERE user_id = $1', [userId])).rows;
   const transactions = (await db.query(
-    'SELECT id, type, description, category_id, account_id, amount_minor, note, date, created_at FROM transactions'
+    `SELECT id, type, description, category_id, account_id, amount_minor, note, date, created_at
+     FROM transactions WHERE user_id = $1`,
+    [userId]
   )).rows;
   return { accounts, categories, transactions };
 }
 
-function plan(source, dest) {
+// Category numbers that belong to OTHER users (they cannot be reused).
+async function loadForeignCategoryIds(userId) {
+  const { rows } = await db.query('SELECT id FROM categories WHERE user_id <> $1', [userId]);
+  return new Set(rows.map(row => row.id));
+}
+
+function plan(source, dest, foreignCategoryIds = new Set()) {
   const conflicts = [];
   const conflict = (entity, id, reason) => conflicts.push({ entity, id, reason });
   const result = { accounts: [], categories: [], transactions: [] }; // records to insert
+  // source category number -> number in PostgreSQL. Entries for categories that
+  // still have to be created with a NEW number (remap: true) are filled in by insertAll().
+  const categoryMap = new Map();
   const alreadyThere = { accounts: 0, categories: 0, transactions: 0 };
 
   const destAccounts = new Map(dest.accounts.map(row => [row.id, row]));
@@ -168,11 +186,23 @@ function plan(source, dest) {
     const existing = destCategories.get(row.id);
     const nameKey = `${row.type}\u0000${row.name.toLowerCase()}`;
     if (existing) {
-      if (sameCategory(row, existing)) alreadyThere.categories += 1;
-      else conflict('category', row.id, 'A category with this id already exists with a different name or type.');
+      if (sameCategory(row, existing)) {
+        alreadyThere.categories += 1;
+        categoryMap.set(row.id, row.id);
+      } else conflict('category', row.id, 'A category with this id already exists with a different name or type.');
     } else if (destCategoryNames.has(nameKey)) {
-      conflict('category', row.id, `The ${row.type} category "${row.name}" already exists with a different id (${destCategoryNames.get(nameKey)}).`);
+      if (foreignCategoryIds.has(row.id)) {
+        // The number is taken by another user, so an earlier run must have given
+        // this category a new number: it is already migrated.
+        alreadyThere.categories += 1;
+        categoryMap.set(row.id, destCategoryNames.get(nameKey));
+      } else {
+        conflict('category', row.id, `The ${row.type} category "${row.name}" already exists with a different id (${destCategoryNames.get(nameKey)}).`);
+      }
+    } else if (foreignCategoryIds.has(row.id)) {
+      result.categories.push({ ...row, remap: true });
     } else {
+      categoryMap.set(row.id, row.id);
       result.categories.push(row);
     }
   }
@@ -181,14 +211,15 @@ function plan(source, dest) {
   for (const row of source.transactions) {
     const existing = destTransactions.get(row.id);
     if (existing) {
-      if (sameTransaction(row, existing)) alreadyThere.transactions += 1;
+      const mapped = { ...row, category_id: categoryMap.has(row.category_id) ? categoryMap.get(row.category_id) : row.category_id };
+      if (sameTransaction(mapped, existing)) alreadyThere.transactions += 1;
       else conflict('transaction', row.id, 'A transaction with this id already exists with different data.');
     } else {
       result.transactions.push(row);
     }
   }
 
-  return { toInsert: result, alreadyThere, conflicts };
+  return { toInsert: result, alreadyThere, conflicts, categoryMap };
 }
 
 // ---------------------------------------------------------------------------
@@ -199,28 +230,45 @@ function* chunks(rows) {
   for (let i = 0; i < rows.length; i += CHUNK) yield rows.slice(i, i + CHUNK);
 }
 
-async function insertAll(toInsert) {
+async function insertAll(userId, toInsert, categoryMap) {
   for (const part of chunks(toInsert.accounts)) {
     await db.query(
-      `INSERT INTO accounts (id, name, type, balance_minor)
-       SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::bigint[])`,
-      [part.map(r => r.id), part.map(r => r.name), part.map(r => r.type), part.map(r => r.balance_minor)]
+      `INSERT INTO accounts (user_id, id, name, type, balance_minor)
+       SELECT $1, * FROM unnest($2::text[], $3::text[], $4::text[], $5::bigint[])`,
+      [userId, part.map(r => r.id), part.map(r => r.name), part.map(r => r.type), part.map(r => r.balance_minor)]
     );
   }
-  for (const part of chunks(toInsert.categories)) {
+  const keep = toInsert.categories.filter(r => !r.remap);
+  const remap = toInsert.categories.filter(r => r.remap);
+  for (const part of chunks(keep)) {
     // The id column is GENERATED ALWAYS, so keeping the old id needs OVERRIDING SYSTEM VALUE.
     await db.query(
-      `INSERT INTO categories (id, name, type) OVERRIDING SYSTEM VALUE
-       SELECT * FROM unnest($1::int[], $2::text[], $3::text[])`,
-      [part.map(r => r.id), part.map(r => r.name), part.map(r => r.type)]
+      `INSERT INTO categories (user_id, id, name, type) OVERRIDING SYSTEM VALUE
+       SELECT $1, * FROM unnest($2::int[], $3::text[], $4::text[])`,
+      [userId, part.map(r => r.id), part.map(r => r.name), part.map(r => r.type)]
     );
+  }
+  if (remap.length > 0) {
+    // Make sure a generated number cannot equal a number that was just copied.
+    if (keep.length > 0) {
+      await db.query(`SELECT setval(pg_get_serial_sequence('categories', 'id'), (SELECT MAX(id) FROM categories))`);
+    }
+    for (const row of remap) {
+      const { rows } = await db.query(
+        'INSERT INTO categories (user_id, name, type) VALUES ($1, $2, $3) RETURNING id',
+        [userId, row.name, row.type]
+      );
+      categoryMap.set(row.id, rows[0].id);
+    }
   }
   for (const part of chunks(toInsert.transactions)) {
     await db.query(
-      `INSERT INTO transactions (id, type, description, category_id, account_id, amount_minor, note, date, created_at)
-       SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::int[], $5::text[], $6::bigint[], $7::text[], $8::text[], $9::bigint[])`,
+      `INSERT INTO transactions (user_id, id, type, description, category_id, account_id, amount_minor, note, date, created_at)
+       SELECT $1, * FROM unnest($2::text[], $3::text[], $4::text[], $5::int[], $6::text[], $7::bigint[], $8::text[], $9::text[], $10::bigint[])`,
       [
-        part.map(r => r.id), part.map(r => r.type), part.map(r => r.description), part.map(r => r.category_id),
+        userId,
+        part.map(r => r.id), part.map(r => r.type), part.map(r => r.description),
+        part.map(r => (categoryMap.has(r.category_id) ? categoryMap.get(r.category_id) : r.category_id)),
         part.map(r => r.account_id), part.map(r => r.amount_minor), part.map(r => r.note), part.map(r => r.date),
         part.map(r => r.created_at)
       ]
@@ -230,8 +278,8 @@ async function insertAll(toInsert) {
 
 // Reads everything back and compares it with the source. Any difference throws,
 // which rolls the whole migration back.
-async function verify(source, before) {
-  const dest = await loadDestination();
+async function verify(userId, source, before, categoryMap) {
+  const dest = await loadDestination(userId);
   const check = (condition, what) => {
     if (!condition) throw new Error(`Read-back check failed: ${what}.`);
   };
@@ -240,8 +288,12 @@ async function verify(source, before) {
   const categories = new Map(dest.categories.map(row => [row.id, row]));
   const transactions = new Map(dest.transactions.map(row => [row.id, row]));
   source.accounts.forEach(row => check(accounts.has(row.id) && sameAccount(row, accounts.get(row.id)), `account ${row.id}`));
-  source.categories.forEach(row => check(categories.has(row.id) && sameCategory(row, categories.get(row.id)), `category ${row.id}`));
-  source.transactions.forEach(row => check(transactions.has(row.id) && sameTransaction(row, transactions.get(row.id)), `transaction ${row.id}`));
+  const mapCategory = id => (categoryMap.has(id) ? categoryMap.get(id) : id);
+  source.categories.forEach(row => check(categories.has(mapCategory(row.id)) && sameCategory(row, categories.get(mapCategory(row.id))), `category ${row.id}`));
+  source.transactions.forEach(row => check(
+    transactions.has(row.id) && sameTransaction({ ...row, category_id: mapCategory(row.category_id) }, transactions.get(row.id)),
+    `transaction ${row.id}`
+  ));
 
   // Every migrated account must end with the balance the source data implies.
   const expected = new Map(source.accounts.map(row => [row.id, Number(row.balance_minor)]));
@@ -251,8 +303,9 @@ async function verify(source, before) {
   const migratedOnly = new Set(source.accounts.map(row => row.id));
   const { rows } = await db.query(`
     SELECT a.id, a.balance_minor + COALESCE(SUM(CASE t.type WHEN 'income' THEN t.amount_minor ELSE -t.amount_minor END), 0)::bigint AS current_minor
-    FROM accounts a LEFT JOIN transactions t ON t.account_id = a.id
-    GROUP BY a.id`);
+    FROM accounts a LEFT JOIN transactions t ON t.user_id = a.user_id AND t.account_id = a.id
+    WHERE a.user_id = $1
+    GROUP BY a.user_id, a.id`, [userId]);
   for (const row of rows) {
     if (!migratedOnly.has(row.id)) continue;
     // Transactions already in PostgreSQL for this account (identical re-run) are in `source` too.
@@ -271,15 +324,29 @@ async function verify(source, before) {
 
 // db.initDatabase() must already have been called (the CLI does it; tests do too).
 // Returns a report; throws MigrationError / Error when nothing could be done.
-async function migrate({ sourcePath, apply = false }) {
+async function migrate({ sourcePath, userEmail, apply = false }) {
   const source = readSource(sourcePath);
+  if (typeof userEmail !== 'string' || userEmail.trim() === '') {
+    throw new MigrationError('No destination user given. Use --user-email <email of a registered user>.');
+  }
 
   const report = await db.runInTransaction(async () => {
     // One migration at a time (and not while an import runs).
     await db.query('SELECT pg_advisory_xact_lock($1)', [MIGRATION_LOCK_ID]);
 
-    const before = await loadDestination();
-    const { toInsert, alreadyThere, conflicts } = plan(source, before);
+    const { rows: users } = await db.query(
+      `SELECT id FROM users WHERE email = $1 AND status = 'active'`,
+      [userEmail.trim().toLowerCase()]
+    );
+    if (users.length === 0) {
+      throw new MigrationError(
+        'No active registered user has that email. Register in the app first, then run this again.'
+      );
+    }
+    const userId = users[0].id;
+
+    const before = await loadDestination(userId);
+    const { toInsert, alreadyThere, conflicts, categoryMap } = plan(source, before, await loadForeignCategoryIds(userId));
 
     const base = {
       mode: apply ? 'apply' : 'preview',
@@ -302,8 +369,8 @@ async function migrate({ sourcePath, apply = false }) {
       return { ...base, status: 'already-migrated', saved: false };
     }
 
-    await insertAll(toInsert);
-    const added = await verify(source, before);
+    await insertAll(userId, toInsert, categoryMap);
+    const added = await verify(userId, source, before, categoryMap);
     if (added.accounts !== toInsert.accounts.length || added.categories !== toInsert.categories.length
       || added.transactions !== toInsert.transactions.length) {
       throw new Error('Read-back check failed: the number of new rows is not what was planned.');
@@ -330,9 +397,12 @@ async function migrate({ sourcePath, apply = false }) {
 const HELP = `Copies the data of the old SQLite version into PostgreSQL.
 
 Usage:
-  npm run migrate:sqlite -- --source <path to the SQLite file> [--apply]
+  npm run migrate:sqlite -- --source <path to the SQLite file> --user-email <email> [--apply]
 
   --source <file>  The old SQLite database (opened read-only, never changed). Required.
+  --user-email <email>
+                   The registered user who will own the copied data. Required.
+                   Register in the app first; this tool never creates users.
   --apply          Really copy the data. Without it, only a preview is shown and nothing is saved.
   --help           Show this text.
 
@@ -342,7 +412,7 @@ Exit codes: 0 = done (or nothing to do), 1 = error, 2 = conflicts (nothing was w
 `;
 
 function parseArgs(argv) {
-  const options = { apply: false, help: false, source: undefined };
+  const options = { apply: false, help: false, source: undefined, userEmail: undefined };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--apply') options.apply = true;
@@ -351,6 +421,10 @@ function parseArgs(argv) {
       options.source = argv[i + 1];
       i += 1;
     } else if (arg.startsWith('--source=')) options.source = arg.slice('--source='.length);
+    else if (arg === '--user-email') {
+      options.userEmail = argv[i + 1];
+      i += 1;
+    } else if (arg.startsWith('--user-email=')) options.userEmail = arg.slice('--user-email='.length);
     else throw new MigrationError(`Unknown option "${arg}". Use --help.`);
   }
   return options;
@@ -400,12 +474,13 @@ async function main(argv, { out = console.log, err = console.error } = {}) {
       return 0;
     }
     if (!options.source) throw new MigrationError('No source given. Use --source <path to the SQLite file>.');
+    if (!options.userEmail) throw new MigrationError('No destination user given. Use --user-email <email of a registered user>.');
     if (!process.env.DATABASE_URL) {
       throw new MigrationError('DATABASE_URL is not set. Put it in .env or the environment (see .env.example).');
     }
 
     out(`Source:      ${options.source} (read-only)`);
-    out(`Destination: ${describeDestination(process.env.DATABASE_URL)}`);
+    out(`Destination: ${describeDestination(process.env.DATABASE_URL)}, user ${options.userEmail}`);
     out(`Mode:        ${options.apply ? 'APPLY (the data will be saved)' : 'preview (nothing will be saved)'}`);
 
     // Read the source before touching PostgreSQL, so a wrong path fails fast.
@@ -417,7 +492,7 @@ async function main(argv, { out = console.log, err = console.error } = {}) {
       throw new MigrationError(`Cannot start PostgreSQL: ${error.message}`);
     }
 
-    const report = await migrate({ sourcePath: options.source, apply: options.apply });
+    const report = await migrate({ sourcePath: options.source, userEmail: options.userEmail, apply: options.apply });
     printReport(report, out);
     return report.status === 'conflicts' ? 2 : 0;
   } catch (error) {

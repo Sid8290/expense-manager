@@ -20,7 +20,8 @@ const { Pool, types: pgTypes } = require('pg');
 // remembers which steps have run, so each step runs exactly once. Never edit
 // or reorder a step that has already shipped; add a new one instead.
 //
-// Versions 1 and 2 are the same two steps the SQLite version had.
+// Versions 1 and 2 are the same two steps the SQLite version had. Versions 3
+// and 4 (Part 6) add users, sessions and per-user ownership of the financial tables.
 //
 // Money is stored as whole minor units (paise) in BIGINT columns, e.g. 12.34
 // is stored as 1234. The limit is 100,000,000,000 (1e11), which does not fit
@@ -94,6 +95,112 @@ const MIGRATIONS = [
       CREATE INDEX idx_transactions_account  ON transactions (account_id);
       CREATE INDEX idx_transactions_category ON transactions (category_id);
       CREATE INDEX idx_transactions_date     ON transactions (date DESC, created_at DESC);
+    `
+  },
+  {
+    // Part 6, step 1: people and their login sessions.
+    //
+    // users.email is stored already normalized (trimmed, lower case); the CHECK
+    // makes the database refuse anything else, so "A@x.com" and "a@x.com" can
+    // never be two accounts. password_hash holds an Argon2id hash, never the
+    // password. A user with status 'legacy' is the locked placeholder that owns
+    // data created before accounts existed (see version 4); it has no hash and
+    // therefore can never log in.
+    //
+    // user_sessions is the table connect-pg-simple (the session store) reads and
+    // writes. It is created here, by our own migration, instead of by the library,
+    // so there is exactly one migration system.
+    version: 3,
+    sql: `
+      CREATE TABLE users (
+        id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        name          TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 80),
+        email         TEXT NOT NULL CHECK (length(email) BETWEEN 3 AND 254 AND email = lower(btrim(email))),
+        password_hash TEXT,
+        status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled', 'legacy')),
+        created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+        CONSTRAINT users_email_unique UNIQUE (email),
+        CONSTRAINT users_hash_matches_status CHECK (
+          (status = 'legacy' AND password_hash IS NULL) OR (status <> 'legacy' AND password_hash IS NOT NULL)
+        )
+      );
+      -- At most one placeholder owner can ever exist.
+      CREATE UNIQUE INDEX users_single_legacy ON users (status) WHERE status = 'legacy';
+
+      CREATE TABLE user_sessions (
+        sid    VARCHAR NOT NULL PRIMARY KEY,
+        sess   JSON NOT NULL,
+        expire TIMESTAMP(6) NOT NULL
+      );
+      CREATE INDEX idx_user_sessions_expire ON user_sessions (expire);
+    `
+  },
+  {
+    // Part 6, step 2: every account, category and transaction belongs to one user.
+    //
+    // Existing rows (from before accounts existed) are NOT given to a made-up
+    // default user with a password. If any exist, they are assigned to the locked
+    // 'legacy' placeholder created below; nobody can log in as it, so nobody sees
+    // the data until the server operator hands it to a real, registered user with
+    // `npm run claim-legacy` (backend/tools/claim-legacy-data.js). On a database
+    // with no financial rows, no placeholder is created.
+    //
+    // The keys are rebuilt so that the database itself keeps users apart:
+    //  - ids are unique PER USER (two users may both have an account "acc-1"),
+    //  - a transaction points at its account with (user_id, account_id) and at
+    //    its category with (user_id, category_id, type), so it is impossible to
+    //    store a transaction that uses another user's account or category.
+    // The foreign keys are NO ACTION + DEFERRABLE INITIALLY IMMEDIATE: they check
+    // after every statement exactly like RESTRICT would, but the claim tool can
+    // defer them for one transaction while it moves a whole user's data.
+    version: 4,
+    sql: `
+      INSERT INTO users (name, email, password_hash, status)
+      SELECT 'Legacy data (unclaimed)', 'legacy-owner@expense-manager.invalid', NULL, 'legacy'
+      WHERE EXISTS (SELECT 1 FROM accounts) OR EXISTS (SELECT 1 FROM categories) OR EXISTS (SELECT 1 FROM transactions);
+
+      ALTER TABLE accounts     ADD COLUMN user_id UUID;
+      ALTER TABLE categories   ADD COLUMN user_id UUID;
+      ALTER TABLE transactions ADD COLUMN user_id UUID;
+
+      UPDATE accounts     SET user_id = (SELECT id FROM users WHERE status = 'legacy');
+      UPDATE categories   SET user_id = (SELECT id FROM users WHERE status = 'legacy');
+      UPDATE transactions SET user_id = (SELECT id FROM users WHERE status = 'legacy');
+
+      ALTER TABLE accounts     ALTER COLUMN user_id SET NOT NULL;
+      ALTER TABLE categories   ALTER COLUMN user_id SET NOT NULL;
+      ALTER TABLE transactions ALTER COLUMN user_id SET NOT NULL;
+
+      ALTER TABLE transactions DROP CONSTRAINT transactions_account_id_fkey;
+      ALTER TABLE transactions DROP CONSTRAINT transactions_category_id_type_fkey;
+      ALTER TABLE transactions DROP CONSTRAINT transactions_pkey;
+      ALTER TABLE accounts     DROP CONSTRAINT accounts_pkey;
+      ALTER TABLE categories   DROP CONSTRAINT categories_id_type_key;
+      DROP INDEX accounts_name_unique;
+      DROP INDEX categories_type_name_unique;
+
+      ALTER TABLE accounts
+        ADD CONSTRAINT accounts_pkey PRIMARY KEY (user_id, id),
+        ADD CONSTRAINT accounts_user_fkey FOREIGN KEY (user_id) REFERENCES users (id)
+          ON DELETE NO ACTION DEFERRABLE INITIALLY IMMEDIATE;
+      ALTER TABLE categories
+        ADD CONSTRAINT categories_owner_id_type_key UNIQUE (user_id, id, type),
+        ADD CONSTRAINT categories_user_fkey FOREIGN KEY (user_id) REFERENCES users (id)
+          ON DELETE NO ACTION DEFERRABLE INITIALLY IMMEDIATE;
+      ALTER TABLE transactions
+        ADD CONSTRAINT transactions_pkey PRIMARY KEY (user_id, id),
+        ADD CONSTRAINT transactions_user_fkey FOREIGN KEY (user_id) REFERENCES users (id)
+          ON DELETE NO ACTION DEFERRABLE INITIALLY IMMEDIATE,
+        ADD CONSTRAINT transactions_account_owner_fkey FOREIGN KEY (user_id, account_id)
+          REFERENCES accounts (user_id, id) ON DELETE NO ACTION DEFERRABLE INITIALLY IMMEDIATE,
+        ADD CONSTRAINT transactions_category_owner_fkey FOREIGN KEY (user_id, category_id, type)
+          REFERENCES categories (user_id, id, type) ON DELETE NO ACTION DEFERRABLE INITIALLY IMMEDIATE;
+
+      CREATE UNIQUE INDEX accounts_owner_name_unique ON accounts (user_id, lower(name));
+      CREATE UNIQUE INDEX categories_owner_type_name_unique ON categories (user_id, type, lower(name));
+      CREATE INDEX idx_transactions_owner_date ON transactions (user_id, date DESC, created_at DESC);
+      DROP INDEX idx_transactions_date;
     `
   }
 ];

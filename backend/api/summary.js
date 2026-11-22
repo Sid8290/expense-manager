@@ -25,7 +25,7 @@ const EXPENSE_SUM = `COALESCE(SUM(t.amount_minor) FILTER (WHERE t.type = 'expens
 
 async function summary({ req }) {
   const filters = readFilters(req.query);
-  const { where, params } = buildWhere(filters);
+  const { where, params } = buildWhere(req.user.id, filters);
 
   const result = await db.runInTransaction(async () => {
     await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');

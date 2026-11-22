@@ -2,6 +2,10 @@
 
 // /api/accounts: create, read, update and delete accounts.
 //
+// Every query here is scoped to the logged-in user (`userId`, from the session):
+// a user can only see, change or delete their own accounts. Another user's
+// account id answers 404, exactly like an id that does not exist.
+//
 // Mirrors the frontend rules: six account types, names unique ignoring case,
 // `balance` is the INITIAL balance (>= 0), and an account that transactions
 // use cannot be deleted.
@@ -22,8 +26,9 @@ const SELECT_ACCOUNTS = `
          a.balance_minor + COALESCE(SUM(CASE t.type WHEN 'income' THEN t.amount_minor ELSE -t.amount_minor END), 0)::bigint
            AS current_minor
   FROM accounts a
-  LEFT JOIN transactions t ON t.account_id = a.id
+  LEFT JOIN transactions t ON t.user_id = a.user_id AND t.account_id = a.id
 `;
+const BY_OWNER = 'WHERE a.user_id = $1';
 
 function toAccount(row) {
   return {
@@ -35,15 +40,18 @@ function toAccount(row) {
   };
 }
 
-async function findAccount(id) {
-  const { rows } = await db.query(`${SELECT_ACCOUNTS} WHERE a.id = $1 GROUP BY a.id`, [id]);
+async function findAccount(userId, id) {
+  const { rows } = await db.query(`${SELECT_ACCOUNTS} ${BY_OWNER} AND a.id = $2 GROUP BY a.user_id, a.id`, [userId, id]);
   const row = rows[0];
   if (!row) throw new ApiError(404, 'NOT_FOUND', 'No account with this id.');
   return toAccount(row);
 }
 
-async function countTransactions(accountId) {
-  const { rows } = await db.query('SELECT COUNT(*) AS n FROM transactions WHERE account_id = $1', [accountId]);
+async function countTransactions(userId, accountId) {
+  const { rows } = await db.query(
+    'SELECT COUNT(*) AS n FROM transactions WHERE user_id = $1 AND account_id = $2',
+    [userId, accountId]
+  );
   return rows[0].n;
 }
 
@@ -52,9 +60,9 @@ async function countTransactions(accountId) {
 // toLowerCase() here matches what the frontend does for other alphabets and
 // gives a friendly message; the index is the safety net. The table is tiny, so
 // scanning it is fine.
-async function nameTaken(name, exceptId) {
+async function nameTaken(userId, name, exceptId) {
   const wanted = name.toLowerCase();
-  const { rows } = await db.query('SELECT id, name FROM accounts');
+  const { rows } = await db.query('SELECT id, name FROM accounts WHERE user_id = $1', [userId]);
   return rows.some(row => row.id !== exceptId && row.name.toLowerCase() === wanted);
 }
 
@@ -73,30 +81,31 @@ function readBody(body, isCreate) {
   return clean;
 }
 
-async function allAccounts() {
+async function allAccounts(userId) {
   // seq is the insertion order (what SQLite's hidden rowid used to provide).
-  const { rows } = await db.query(`${SELECT_ACCOUNTS} GROUP BY a.id ORDER BY a.seq`);
+  const { rows } = await db.query(`${SELECT_ACCOUNTS} ${BY_OWNER} GROUP BY a.user_id, a.id ORDER BY a.seq`, [userId]);
   return rows.map(toAccount);
 }
 
-async function list() {
-  return ok(await allAccounts());
+async function list({ req }) {
+  return ok(await allAccounts(req.user.id));
 }
 
 // Writes one account. The caller has already validated it (readBody) and
 // checked that its id and name are free. `input.id` must be set.
-async function insertAccount(input) {
+async function insertAccount(userId, input) {
   await db.query(
-    'INSERT INTO accounts (id, name, type, balance_minor) VALUES ($1, $2, $3, $4)',
-    [input.id, input.name, input.type, toMinor(input.balance)]
+    'INSERT INTO accounts (user_id, id, name, type, balance_minor) VALUES ($1, $2, $3, $4, $5)',
+    [userId, input.id, input.name, input.type, toMinor(input.balance)]
   );
 }
 
-async function get({ params }) {
-  return ok(await findAccount(v.textIdParam(params.id)));
+async function get({ req, params }) {
+  return ok(await findAccount(req.user.id, v.textIdParam(params.id)));
 }
 
-async function create({ body }) {
+async function create({ req, body }) {
+  const userId = req.user.id;
   const input = readBody(body, true);
   const id = input.id || `acc-${crypto.randomUUID()}`;
 
@@ -104,35 +113,36 @@ async function create({ body }) {
   // (If two requests race past the checks, the database's unique constraints
   // reject the second one and server.js answers 409.)
   return db.runInTransaction(async () => {
-    const existing = await db.query('SELECT 1 FROM accounts WHERE id = $1', [id]);
+    const existing = await db.query('SELECT 1 FROM accounts WHERE user_id = $1 AND id = $2', [userId, id]);
     if (existing.rowCount > 0) {
       throw new ApiError(409, 'CONFLICT', 'An account with this id already exists.');
     }
-    if (await nameTaken(input.name)) {
+    if (await nameTaken(userId, input.name)) {
       throw new ApiError(409, 'CONFLICT', `An account named "${input.name}" already exists.`);
     }
 
-    await insertAccount({ ...input, id });
+    await insertAccount(userId, { ...input, id });
 
-    return ok(await findAccount(id), 201, { Location: `/api/accounts/${id}` });
+    return ok(await findAccount(userId, id), 201, { Location: `/api/accounts/${id}` });
   });
 }
 
 // PUT replaces the account's editable fields (name, type, balance).
-async function update({ params, body }) {
+async function update({ req, params, body }) {
+  const userId = req.user.id;
   const id = v.textIdParam(params.id);
 
   return db.runInTransaction(async () => {
-    await findAccount(id); // 404 if missing
+    await findAccount(userId, id); // 404 if missing (or not yours)
     const input = readBody(body, false);
 
-    if (await nameTaken(input.name, id)) {
+    if (await nameTaken(userId, input.name, id)) {
       throw new ApiError(409, 'CONFLICT', `An account named "${input.name}" already exists.`);
     }
 
     // Transactions may only use cash/bank/online accounts, so an account that has
     // transactions cannot be switched to a type that cannot hold them.
-    const used = await countTransactions(id);
+    const used = await countTransactions(userId, id);
     if (used > 0 && !MONEY_TYPES.includes(input.type)) {
       throw new ApiError(
         409,
@@ -142,23 +152,24 @@ async function update({ params, body }) {
     }
 
     await db.query(
-      'UPDATE accounts SET name = $1, type = $2, balance_minor = $3 WHERE id = $4',
-      [input.name, input.type, toMinor(input.balance), id]
+      'UPDATE accounts SET name = $1, type = $2, balance_minor = $3 WHERE user_id = $4 AND id = $5',
+      [input.name, input.type, toMinor(input.balance), userId, id]
     );
 
-    return ok(await findAccount(id));
+    return ok(await findAccount(userId, id));
   });
 }
 
-async function remove({ params }) {
+async function remove({ req, params }) {
+  const userId = req.user.id;
   const id = v.textIdParam(params.id);
 
   return db.runInTransaction(async () => {
-    const account = await findAccount(id);
+    const account = await findAccount(userId, id);
 
     // Never cascade-delete financial records (the frontend does not either).
     // The foreign key (ON DELETE RESTRICT) enforces the same rule in the database.
-    const used = await countTransactions(id);
+    const used = await countTransactions(userId, id);
     if (used > 0) {
       throw new ApiError(
         409,
@@ -167,7 +178,7 @@ async function remove({ params }) {
       );
     }
 
-    await db.query('DELETE FROM accounts WHERE id = $1', [id]);
+    await db.query('DELETE FROM accounts WHERE user_id = $1 AND id = $2', [userId, id]);
     return ok({ id });
   });
 }

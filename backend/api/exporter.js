@@ -1,6 +1,6 @@
 'use strict';
 
-// GET /api/export: a read-only snapshot of all financial data in the database,
+// GET /api/export: a read-only snapshot of the logged-in user's financial data,
 // as one JSON document. The three lists are read inside ONE read-only
 // REPEATABLE READ transaction, so they all come from the same snapshot of the
 // database: a transaction saved while the export runs is in all three lists or
@@ -24,14 +24,15 @@ const { allTransactions } = require('./transactions');
 const EXPORT_FORMAT = 'expense-manager-database-export';
 const EXPORT_VERSION = 1;
 
-async function exportData() {
+async function exportData({ req }) {
+  const userId = req.user.id;
   // SET TRANSACTION must be the first statement after BEGIN.
   const data = await db.runInTransaction(async () => {
     await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
     return {
-      accounts: await allAccounts(),
-      categories: await allCategories(),
-      transactions: await allTransactions()
+      accounts: await allAccounts(userId),
+      categories: await allCategories(userId),
+      transactions: await allTransactions(userId)
     };
   });
 

@@ -34,6 +34,15 @@ const results = [];
 let serverProcess = null;
 let origin = '';
 
+// The main test user. Every page opened by newPage() logs in as this user through
+// the real login page; api() below calls the server as the same user.
+const primary = {
+  name: 'Browser Tester',
+  email: `browser.tester.${Date.now()}@example.test`,
+  password: 'Correct-Horse-9-Battery'
+};
+let apiSession = null; // { cookie, csrf } for api()
+
 // ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
@@ -74,13 +83,56 @@ function stopServer() {
   });
 }
 
-async function api(method, urlPath, body) {
-  const response = await fetch(origin + urlPath, {
-    method,
-    headers: body ? { 'Content-Type': 'application/json' } : {},
-    body: body ? JSON.stringify(body) : undefined
+const cookieOf = response => {
+  const line = response.headers.getSetCookie().find(item => item.startsWith('em.sid='));
+  return line ? line.split(';')[0] : undefined;
+};
+
+// Registers the main user straight against the API and keeps its session for api().
+async function createPrimaryUser() {
+  const first = await fetch(origin + '/api/auth/csrf');
+  const pre = { cookie: cookieOf(first), csrf: (await first.json()).data.csrfToken };
+  const response = await fetch(origin + '/api/auth/register', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: pre.cookie, 'X-CSRF-Token': pre.csrf },
+    body: JSON.stringify({ ...primary, confirmPassword: primary.password })
   });
+  if (response.status !== 201) throw new Error('could not register the test user: ' + (await response.text()));
+  apiSession = { cookie: cookieOf(response), csrf: (await response.json()).data.csrfToken };
+}
+
+// A new api() session for the main user (used after a check deleted every session).
+async function loginApi() {
+  const first = await fetch(origin + '/api/auth/csrf');
+  const pre = { cookie: cookieOf(first), csrf: (await first.json()).data.csrfToken };
+  const response = await fetch(origin + '/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: pre.cookie, 'X-CSRF-Token': pre.csrf },
+    body: JSON.stringify({ email: primary.email, password: primary.password })
+  });
+  apiSession = { cookie: cookieOf(response), csrf: (await response.json()).data.csrfToken };
+}
+
+async function api(method, urlPath, body) {
+  const headers = { Cookie: apiSession.cookie, 'X-CSRF-Token': apiSession.csrf };
+  if (body) headers['Content-Type'] = 'application/json';
+  const response = await fetch(origin + urlPath, { method, headers, body: body ? JSON.stringify(body) : undefined });
   return (await response.json()).data;
+}
+
+// Opens a URL that may redirect straight away (the redirect aborts the first navigation).
+async function visit(page, url) {
+  await page.goto(url, { waitUntil: 'commit' }).catch(() => {});
+}
+
+// Logs a browser page in through the real login form and waits for the dashboard.
+async function loginThroughForm(page, { email, password } = primary) {
+  await page.goto(origin + '/pages/login.html');
+  await page.fill('#login-email', email);
+  await page.fill('#login-password', password);
+  await page.click('#login-form button[type=submit]');
+  await page.waitForURL(url => url.pathname === '/index.html');
+  await page.waitForFunction(() => !document.documentElement.classList.contains('data-pending'));
 }
 
 async function check(name, fn) {
@@ -112,7 +164,7 @@ async function open(page, pagePath) {
 }
 
 // New isolated browser context (its own localStorage), collecting console problems.
-async function newPage(browser, { legacy } = {}) {
+async function newPage(browser, { legacy, login = true } = {}) {
   const context = await browser.newContext();
   if (legacy) {
     // Pre-fills localStorage ONCE, before any page script runs.
@@ -129,6 +181,9 @@ async function newPage(browser, { legacy } = {}) {
   page.on('console', message => {
     if (message.type() !== 'error') return;
     if (message.location().url.includes('cdnjs.cloudflare.com')) return; // blocked on purpose below
+    // The browser logs every 4xx answer as a console error. The ones from the auth
+    // endpoints are expected ("not logged in", "wrong password") and are asserted on explicitly.
+    if (/\/api\/auth\//.test(message.location().url) && /status of 40[01]/.test(message.text())) return;
     page.problems.push(`console: ${message.text()} (${message.location().url})`);
   });
   page.on('pageerror', error => page.problems.push('pageerror: ' + error.message));
@@ -138,6 +193,7 @@ async function newPage(browser, { legacy } = {}) {
   page.on('dialog', dialog => dialog.accept());
   // The icon font comes from a CDN. It is not part of this check.
   await context.route(/cdnjs\.cloudflare\.com/, route => route.abort());
+  if (login) await loginThroughForm(page);
   return page;
 }
 
@@ -148,13 +204,103 @@ const storageKeys = page => page.evaluate(() => Object.keys(localStorage).sort()
 // ---------------------------------------------------------------------------
 
 async function main() {
-  testSchema = await require('./helpers/pg-test-db').createTestSchema();
+  const testDb = require('./helpers/pg-test-db'); // also provides a SESSION_SECRET for the server
+  testSchema = await testDb.createTestSchema();
   await startServer();
+  await createPrimaryUser();
   const browser = await playwright.chromium.launch();
   const today = new Date();
   const iso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
 
   console.log(`\nServer: ${origin} (temporary database)\n`);
+
+  console.log('Scenario 0: accounts, login, logout and expired sessions (real browser)');
+
+  const pages6 = ['/', '/pages/transactions.html', '/pages/accounts.html', '/pages/categories.html', '/pages/analytics.html', '/pages/settings.html'];
+  const authUser = { name: 'Form User', email: `form.user.${Date.now()}@example.test`, password: 'Another-Good-Pass-7' };
+  const authPage = await newPage(browser, { login: false });
+
+  await check('without a login every page goes to the login page and shows no financial content', async () => {
+    for (const target of pages6) {
+      await visit(authPage, origin + target);
+      await authPage.waitForFunction(() => location.pathname === '/pages/login.html');
+      equal(await authPage.locator('.main-grid').count(), 0, `${target} content`);
+    }
+    equal((await authPage.evaluate(() => Object.keys(localStorage))).filter(key => key.startsWith('em_transactions')).length, 0, 'no financial keys');
+  });
+
+  await check('registration: the form checks matching passwords, the server checks the rules', async () => {
+    await authPage.goto(origin + '/pages/register.html');
+    await authPage.fill('#register-name', authUser.name);
+    await authPage.fill('#register-email', authUser.email);
+    await authPage.fill('#register-password', authUser.password);
+    await authPage.fill('#register-confirm', 'something else 99');
+    await authPage.click('#register-form button[type=submit]');
+    truthy((await text(authPage, '#register-form .form-message')).includes('do not match'), 'mismatch message');
+
+    await authPage.fill('#register-password', 'short1');
+    await authPage.fill('#register-confirm', 'short1');
+    await authPage.click('#register-form button[type=submit]');
+    await authPage.waitForFunction(() => document.querySelector('#register-form .form-message').textContent.includes('at least 10'));
+  });
+
+  await check('registration logs the user in; the header shows their name and a Log out button; no secret reaches browser storage', async () => {
+    await authPage.fill('#register-password', authUser.password);
+    await authPage.fill('#register-confirm', authUser.password);
+    await authPage.click('#register-form button[type=submit]');
+    await authPage.waitForURL(url => url.pathname === '/index.html');
+    await authPage.waitForFunction(() => !document.documentElement.classList.contains('data-pending'));
+    equal(await text(authPage, '#user-menu .user-name'), authUser.name, 'name in header');
+    truthy(await authPage.locator('#user-menu .logout-button').isVisible(), 'logout button');
+    const stored = await authPage.evaluate(() => JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage }));
+    truthy(!stored.includes(authUser.password), 'password not stored');
+    truthy(!/csrf|em\.sid|token/i.test(stored), 'no token or session id in web storage');
+    equal(await authPage.evaluate(() => document.cookie), '', 'the session cookie is HttpOnly (not readable by scripts)');
+    equal(authPage.problems.length, 0, 'console problems: ' + authPage.problems.join(' | '));
+  });
+
+  await check('the settings page shows the account name and email (not placeholder text) and no editable account form', async () => {
+    await open(authPage, '/pages/settings.html');
+    equal(await text(authPage, '#info-name'), `Name: ${authUser.name}`, 'name');
+    equal(await text(authPage, '#info-email'), `Email: ${authUser.email}`, 'email');
+    equal(await authPage.locator('.update-account-form').count(), 0, 'old fake account form is gone');
+  });
+
+  await check('logout ends the session: going back to a page sends you to login, and the API says 401', async () => {
+    await open(authPage, '/');
+    await authPage.click('#user-menu .logout-button');
+    await authPage.waitForURL(url => url.pathname === '/pages/login.html');
+    truthy((await text(authPage, '#auth-notice')).includes('logged out'), 'notice');
+    await visit(authPage, origin + '/pages/transactions.html');
+    await authPage.waitForFunction(() => location.pathname === '/pages/login.html');
+    const status = await authPage.evaluate(async () => (await fetch('/api/accounts')).status);
+    equal(status, 401, 'API after logout');
+  });
+
+  await check('login: a wrong password shows one generic message; the right one opens the dashboard', async () => {
+    await authPage.goto(origin + '/pages/login.html');
+    await authPage.fill('#login-email', authUser.email);
+    await authPage.fill('#login-password', 'Wrong-Password-1');
+    await authPage.click('#login-form button[type=submit]');
+    await authPage.waitForFunction(() => document.querySelector('#login-form .form-message').textContent.includes('Invalid email or password'));
+    await authPage.fill('#login-password', authUser.password);
+    await authPage.click('#login-form button[type=submit]');
+    await authPage.waitForURL(url => url.pathname === '/index.html');
+  });
+
+  await check('an expired session sends the user to the login page with an explanation', async () => {
+    await open(authPage, '/pages/categories.html');
+    await testDb.admin(`DELETE FROM ${testSchema.schema}.user_sessions`); // the server forgets every session
+    await authPage.fill('#category-name', 'After expiry');
+    await authPage.click('.add-category-form button[type=submit]');
+    await authPage.waitForURL(url => url.pathname === '/pages/login.html');
+    truthy((await text(authPage, '#auth-notice')).includes('session has expired'), 'expiry notice');
+    await loginApi();
+    equal((await api('GET', '/api/categories')).some(c => c.name === 'After expiry'), false, 'nothing was saved');
+  });
+
+  await authPage.context().close();
+  console.log('');
   console.log('Scenario 1: fresh browser, empty database');
 
   const page = await newPage(browser);
@@ -460,7 +606,9 @@ async function main() {
     truthy((await text(page, '#bill-list')).includes('Electricity'), 'bill');
     truthy((await text(page, '#todo-items')).includes('Pay rent'), 'todo');
     const keys = await storageKeys(page);
-    truthy(['em_settings', 'em_bills', 'em_todos'].every(key => keys.includes(key)), 'keys ' + keys);
+    // Per user: the key carries the user's id (and nothing is stored under a signed-out key).
+    truthy(['em_settings:', 'em_bills:', 'em_todos:'].every(prefix => keys.some(key => key.startsWith(prefix) && !key.endsWith(':signed-out'))), 'keys ' + keys);
+    truthy(keys.every(key => !key.endsWith(':signed-out')), 'nothing under a signed-out key: ' + keys);
   });
 
   await check('"Reset" clears only settings, bills and to-dos; database data stays', async () => {
@@ -469,9 +617,9 @@ async function main() {
     await page.waitForFunction(() => !document.documentElement.classList.contains('data-pending'));
     // The old bill list is gone. (The app re-creates an EMPTY bill list on the next load; that is existing behaviour.)
     const local = await page.evaluate(() => ({
-      settings: localStorage.getItem('em_settings'),
-      bills: localStorage.getItem('em_bills'),
-      todos: localStorage.getItem('em_todos')
+      settings: localStorage.getItem(Object.keys(localStorage).find(k => k.startsWith('em_settings:'))),
+      bills: localStorage.getItem(Object.keys(localStorage).find(k => k.startsWith('em_bills:'))),
+      todos: localStorage.getItem(Object.keys(localStorage).find(k => k.startsWith('em_todos:')))
     }));
     equal(local.settings, null, 'em_settings');
     truthy(local.bills === null || local.bills === '[]', 'em_bills reset: ' + local.bills);
@@ -709,6 +857,7 @@ async function main() {
     const context = await browser.newContext({ viewport: { width: 360, height: 800 } });
     await context.route(/cdnjs\.cloudflare\.com/, route => route.abort());
     const p = await context.newPage();
+    await loginThroughForm(p);
     for (const target of ['/', '/pages/transactions.html', '/pages/accounts.html', '/pages/categories.html', '/pages/analytics.html', '/pages/settings.html']) {
       await open(p, target);
       const extra = await p.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
@@ -730,6 +879,37 @@ async function main() {
     const categoryNames = await p.$$eval('button[data-name]', buttons => buttons.map(b => b.getAttribute('aria-label')));
     truthy(categoryNames.length > 0 && categoryNames.every(name => /^Delete category .+/.test(name)), 'category buttons: ' + categoryNames.join(' | '));
     await p.context().close();
+  });
+
+
+  console.log('\nScenario 8: a second user in a second browser sees none of the first user\'s data');
+
+  await check('another registered user finds every page empty, and their browser settings are separate', async () => {
+    const second = await newPage(browser, { login: false });
+    const other = { name: 'Second Person', email: `second.${Date.now()}@example.test`, password: 'Second-Good-Pass-8' };
+    await second.goto(origin + '/pages/register.html');
+    await second.fill('#register-name', other.name);
+    await second.fill('#register-email', other.email);
+    await second.fill('#register-password', other.password);
+    await second.fill('#register-confirm', other.password);
+    await second.click('#register-form button[type=submit]');
+    await second.waitForURL(url => url.pathname === '/index.html');
+    await second.waitForFunction(() => !document.documentElement.classList.contains('data-pending'));
+
+    equal(await text(second, '#total-income'), await money(second, 0), 'income');
+    await open(second, '/pages/transactions.html');
+    truthy((await text(second, '#transactions-body')).includes('No transactions yet'), 'no transactions');
+    await open(second, '/pages/accounts.html');
+    equal(await second.locator('button[data-account-id]').count(), 0, 'no accounts');
+    const counts = await second.evaluate(async () => {
+      const get = async path => (await (await fetch(path)).json()).data.length;
+      return [await get('/api/accounts'), await get('/api/categories'), await get('/api/transactions')];
+    });
+    equal(counts.join(','), '0,0,0', 'API lists');
+    const keys = await storageKeys(second);
+    truthy(keys.every(key => !key.includes(primary.email)), 'no keys of the other user');
+    truthy((await api('GET', '/api/accounts')).length > 0, 'the first user still has accounts');
+    await second.context().close();
   });
 
   await browser.close();

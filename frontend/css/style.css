@@ -1530,3 +1530,71 @@ html.data-error main > :not(header):not(.status-banners) {
 #migration-report {
   margin-top: var(--spacing-medium);
 }
+
+/* Login and registration pages */
+
+.auth-page {
+  justify-content: center;
+  align-items: center;
+}
+
+.auth-card {
+  width: min(100%, 26rem);
+
+  margin: var(--spacing-large) var(--spacing-medium);
+  padding: var(--spacing-large);
+
+  display: flex;
+  flex-direction: column;
+
+  gap: var(--spacing-medium);
+
+  background-color: var(--surface);
+
+  border: 1px solid var(--border);
+  border-radius: var(--radius-large);
+
+  box-shadow: var(--shadow);
+}
+
+.auth-card h1 {
+  font-size: var(--font-large);
+}
+
+.auth-card h2 {
+  font-size: var(--font-medium);
+}
+
+.auth-card form {
+  display: flex;
+  flex-direction: column;
+
+  gap: var(--spacing-small);
+}
+
+.auth-card a {
+  color: var(--primary);
+
+  text-decoration: underline;
+}
+
+/* Logged-in user in the header */
+
+.user-menu {
+  display: flex;
+
+  align-items: center;
+
+  gap: var(--spacing-small);
+}
+
+.user-name {
+  max-width: 12rem;
+
+  overflow: hidden;
+
+  text-overflow: ellipsis;
+  white-space: nowrap;
+
+  font-size: var(--font-small);
+}

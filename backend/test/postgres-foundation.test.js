@@ -80,12 +80,29 @@ function urlWith({ port, password, database } = {}) {
   return url.toString();
 }
 
+// Every financial row belongs to a user. These tests are about the financial
+// constraints, so they all use one owner, created on first use in the current schema.
+async function owner() {
+  const existing = await db.query(`SELECT id FROM users WHERE email = 'owner@example.test'`);
+  if (existing.rows[0]) return existing.rows[0].id;
+  const { rows } = await db.query(
+    `INSERT INTO users (name, email, password_hash) VALUES ('Owner', 'owner@example.test', 'not-a-real-hash') RETURNING id`
+  );
+  return rows[0].id;
+}
+
 async function addAccount(id = 'acc-1', name = 'Cash', type = 'cash', balance = 0) {
-  await db.query('INSERT INTO accounts (id, name, type, balance_minor) VALUES ($1, $2, $3, $4)', [id, name, type, balance]);
+  await db.query(
+    'INSERT INTO accounts (user_id, id, name, type, balance_minor) VALUES ($1, $2, $3, $4, $5)',
+    [await owner(), id, name, type, balance]
+  );
 }
 
 async function addCategory(name = 'Salary', type = 'income') {
-  const { rows } = await db.query('INSERT INTO categories (name, type) VALUES ($1, $2) RETURNING id', [name, type]);
+  const { rows } = await db.query(
+    'INSERT INTO categories (user_id, name, type) VALUES ($1, $2, $3) RETURNING id',
+    [await owner(), name, type]
+  );
   return rows[0].id;
 }
 
@@ -95,9 +112,9 @@ async function addTransaction(overrides = {}) {
     amount: 1234, note: '', date: '2025-01-31', createdAt: 1700000000000, ...overrides
   };
   await db.query(
-    `INSERT INTO transactions (id, type, description, category_id, account_id, amount_minor, note, date, created_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-    [row.id, row.type, row.description, row.categoryId, row.accountId, row.amount, row.note, row.date, row.createdAt]
+    `INSERT INTO transactions (id, type, description, category_id, account_id, amount_minor, note, date, created_at, user_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+    [row.id, row.type, row.description, row.categoryId, row.accountId, row.amount, row.note, row.date, row.createdAt, await owner()]
   );
 }
 
@@ -243,7 +260,7 @@ describe('migrations', () => {
     const tables = (await db.query(
       `SELECT table_name FROM information_schema.tables WHERE table_schema = $1 ORDER BY table_name`, [schema]
     )).rows.map(r => r.table_name);
-    assert.deepEqual(tables, ['accounts', 'app_meta', 'categories', 'schema_migrations', 'transactions']);
+    assert.deepEqual(tables, ['accounts', 'app_meta', 'categories', 'schema_migrations', 'transactions', 'user_sessions', 'users']);
     for (const table of ['accounts', 'categories', 'transactions']) {
       assert.equal(await countOf(table), 0, `${table} starts empty`);
     }
@@ -320,12 +337,14 @@ describe('migrations', () => {
          FROM pg_constraint WHERE connamespace = $1::regnamespace ORDER BY 1, 2, 3`, [schema]
     )).rows;
     const find = (table, type, text) => constraints.some(c => c.table_name.endsWith(table) && c.contype === type && c.def.includes(text));
-    assert.ok(find('transactions', 'f', 'FOREIGN KEY (category_id, type) REFERENCES'), 'composite category FK');
-    assert.ok(find('transactions', 'f', 'ON DELETE RESTRICT'), 'RESTRICT delete');
-    assert.ok(find('transactions', 'f', 'FOREIGN KEY (account_id) REFERENCES'), 'account FK');
-    assert.ok(find('categories', 'u', 'UNIQUE (id, type)'), 'unique (id, type)');
+    // Since Part 6 every reference also carries the owner (user_id), so a
+    // transaction can only point at its own user's account and category.
+    assert.ok(find('transactions', 'f', 'FOREIGN KEY (user_id, category_id, type) REFERENCES'), 'composite category FK');
+    assert.ok(find('transactions', 'f', 'FOREIGN KEY (user_id, account_id) REFERENCES'), 'composite account FK');
+    assert.ok(find('transactions', 'f', 'DEFERRABLE'), 'checked like RESTRICT, but deferrable for the claim tool');
+    assert.ok(find('categories', 'u', 'UNIQUE (user_id, id, type)'), 'unique (user_id, id, type)');
     const indexes = (await db.query(`SELECT indexname FROM pg_indexes WHERE schemaname = $1`, [schema])).rows.map(r => r.indexname);
-    for (const name of ['accounts_name_unique', 'categories_type_name_unique', 'idx_transactions_account', 'idx_transactions_category', 'idx_transactions_date']) {
+    for (const name of ['accounts_owner_name_unique', 'categories_owner_type_name_unique', 'idx_transactions_account', 'idx_transactions_category', 'idx_transactions_owner_date', 'users_single_legacy']) {
       assert.ok(indexes.includes(name), `index ${name}`);
     }
     const columns = (await db.query(
@@ -394,7 +413,7 @@ describe('constraints', () => {
       'opening balance above the limit': () => addAccount('a4', 'Big', 'cash', 100000000001),
       'empty account name': () => addAccount('a5', '', 'cash'),
       'account name over 40 characters': () => addAccount('a6', 'x'.repeat(41), 'cash'),
-      'category type': () => db.query(`INSERT INTO categories (name, type) VALUES ('X', 'other')`),
+      'category type': async () => db.query(`INSERT INTO categories (user_id, name, type) VALUES ('${await owner()}', 'X', 'other')`),
       'category name over 30 characters': () => addCategory('y'.repeat(31), 'income'),
       'transaction type': () => addTransaction({ type: 'transfer', categoryId: category }),
       'zero amount': () => addTransaction({ categoryId: category, amount: 0 }),
@@ -519,7 +538,7 @@ describe('numbers', () => {
     await addTransaction({ id: 't2', categoryId: category, amount: 10, createdAt: 1700000000001 }); // 0.10
     const { rows } = await db.query(
       `SELECT a.balance_minor + COALESCE(SUM(CASE t.type WHEN 'income' THEN t.amount_minor ELSE -t.amount_minor END), 0) AS current_minor
-         FROM accounts a LEFT JOIN transactions t ON t.account_id = a.id WHERE a.id = $1 GROUP BY a.id`, ['acc-1']
+         FROM accounts a LEFT JOIN transactions t ON t.user_id = a.user_id AND t.account_id = a.id WHERE a.id = $1 GROUP BY a.user_id, a.id`, ['acc-1']
     );
     assert.equal(rows[0].current_minor, 40);
     assert.equal(rows[0].current_minor / 100, 0.4);
@@ -573,8 +592,8 @@ describe('runInTransaction', () => {
 
   test('commit keeps the changes and returns the result of the work', async () => {
     const result = await db.runInTransaction(async tx => {
-      await tx.query(`INSERT INTO accounts (id, name, type, balance_minor) VALUES ('a1', 'One', 'cash', 1)`);
-      await db.query(`INSERT INTO accounts (id, name, type, balance_minor) VALUES ('a2', 'Two', 'cash', 2)`);
+      await tx.query(`INSERT INTO accounts (user_id, id, name, type, balance_minor) VALUES ('${await owner()}', 'a1', 'One', 'cash', 1)`);
+      await db.query(`INSERT INTO accounts (user_id, id, name, type, balance_minor) VALUES ('${await owner()}', 'a2', 'Two', 'cash', 2)`);
       return 'done';
     });
     assert.equal(result, 'done');
@@ -585,7 +604,7 @@ describe('runInTransaction', () => {
   test('an error rolls everything back and is rethrown unchanged', async () => {
     const failure = new Error('boom');
     const caught = await errorOf(() => db.runInTransaction(async () => {
-      await db.query(`INSERT INTO accounts (id, name, type, balance_minor) VALUES ('a1', 'One', 'cash', 1)`);
+      await db.query(`INSERT INTO accounts (user_id, id, name, type, balance_minor) VALUES ('${await owner()}', 'a1', 'One', 'cash', 1)`);
       throw failure;
     }));
     assert.equal(caught, failure, 'the very same error object');

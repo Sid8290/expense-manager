@@ -1,0 +1,35 @@
+<!doctype html>
+
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="stylesheet" href="../css/style.css" />
+    <script src="../js/api.js"></script>
+    <script src="../js/auth.js"></script>
+    <title>Log in - Expense Manager</title>
+  </head>
+
+  <body data-page="login" class="auth-page">
+    <main class="auth-card">
+      <h1>Expense Manager</h1>
+      <h2>Log in</h2>
+
+      <p id="auth-notice" class="form-note" role="status" hidden></p>
+
+      <form id="login-form" novalidate>
+        <label for="login-email">Email:</label>
+        <input type="email" id="login-email" autocomplete="username" maxlength="254" required />
+
+        <label for="login-password">Password:</label>
+        <input type="password" id="login-password" autocomplete="current-password" maxlength="128" required />
+
+        <button type="submit">Log in</button>
+
+        <p class="form-message" role="alert"></p>
+      </form>
+
+      <p class="form-note">No account yet? <a href="register.html">Register</a></p>
+    </main>
+  </body>
+</html>

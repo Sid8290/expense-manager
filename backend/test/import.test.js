@@ -15,12 +15,15 @@ const http = require('node:http');
 
 const db = require('../db');
 const { TEST_URL, createTestSchema, admin } = require('./helpers/pg-test-db');
+const { registerUser } = require('./helpers/auth');
+
 const { createServer } = require('../server');
 const { MAX_RECORDS } = require('../api/importer');
 
 let testSchema;
 let server;
 let port;
+let me; // the logged-in test user
 
 before(async () => {
   testSchema = await createTestSchema();
@@ -28,6 +31,7 @@ before(async () => {
   server = createServer();
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   port = server.address().port;
+  me = await registerUser(port);
 });
 
 after(async () => {
@@ -56,7 +60,7 @@ beforeEach(async () => {
 function call(method, urlPath, body, { raw, headers = {} } = {}) {
   return new Promise((resolve, reject) => {
     const payload = raw !== undefined ? raw : body === undefined ? undefined : JSON.stringify(body);
-    const sendHeaders = { ...headers };
+    const sendHeaders = { ...me.headers, ...headers };
     if (payload !== undefined) {
       if (!Object.keys(sendHeaders).some(name => name.toLowerCase() === 'content-type')) {
         sendHeaders['Content-Type'] = 'application/json';
@@ -673,7 +677,7 @@ describe('failure during the import', () => {
 
 describe('runInTransaction (database helper)', () => {
   test('commits on success, rolls back on error, and a dry run never keeps anything', async () => {
-    const insert = name => db.query("INSERT INTO categories (name, type) VALUES ($1, 'income')", [name]);
+    const insert = name => db.query("INSERT INTO categories (user_id, name, type) VALUES ($1, $2, 'income')", [me.user.id, name]);
 
     await db.runInTransaction(() => insert('T'));
     assert.equal((await counts()).categories, 1);

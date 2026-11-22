@@ -18,6 +18,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { TEST_URL, createTestSchema, admin } = require('./helpers/pg-test-db');
+const { registerUser, loginUser, rawRequest } = require('./helpers/auth');
 
 const SERVER_JS = path.join(__dirname, '..', 'server.js');
 const REAL_FRONTEND = path.join(__dirname, '..', '..', 'frontend');
@@ -493,10 +494,10 @@ describe('db module', () => {
       const tables = (await db.query(
         'SELECT table_name FROM information_schema.tables WHERE table_schema = $1 ORDER BY table_name', [schema.schema]
       )).rows.map(row => row.table_name);
-      assert.deepEqual(tables, ['accounts', 'app_meta', 'categories', 'schema_migrations', 'transactions']);
+      assert.deepEqual(tables, ['accounts', 'app_meta', 'categories', 'schema_migrations', 'transactions', 'user_sessions', 'users']);
       assert.equal((await db.query('SELECT COUNT(*) AS n FROM app_meta')).rows[0].n, 1);
-      for (const table of ['accounts', 'categories', 'transactions']) {
-        assert.equal((await db.query(`SELECT COUNT(*) AS n FROM ${table}`)).rows[0].n, 0, `${table} is empty`);
+      for (const table of ['accounts', 'categories', 'transactions', 'users']) {
+        assert.equal((await db.query(`SELECT COUNT(*) AS n FROM ${table}`)).rows[0].n, 0, `${table} is empty (no default user is created)`);
       }
     });
   });
@@ -576,18 +577,22 @@ describe('persistence', () => {
     const own = await createTestSchema();
     try {
       const first = await startServer({ databaseUrl: own.url });
-      const created = await fetch(`http://127.0.0.1:${first.port}/api/accounts`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: 'acc-keep', name: 'Kept', type: 'bank', balance: 12.34 })
-      });
+      const owner = await registerUser(first.port);
+      const created = await rawRequest(
+        first.port, 'POST', '/api/accounts',
+        { id: 'acc-keep', name: 'Kept', type: 'bank', balance: 12.34 }, owner.headers
+      );
       assert.equal(created.status, 201);
       await stopServer(first.child);
 
+      // After a restart the user, the data and even the old session are still there.
       const second = await startServer({ databaseUrl: own.url });
-      const list = await (await fetch(`http://127.0.0.1:${second.port}/api/accounts`)).json();
+      const sameSession = await rawRequest(second.port, 'GET', '/api/accounts', undefined, { Cookie: owner.cookie });
+      const loggedInAgain = await loginUser(second.port, { email: owner.user.email });
+      const list = await rawRequest(second.port, 'GET', '/api/accounts', undefined, loggedInAgain.headers);
       await stopServer(second.child);
-      assert.deepEqual(list.data.map(account => [account.id, account.name, account.balance]), [['acc-keep', 'Kept', 12.34]]);
+      assert.equal(sameSession.status, 200, 'the session survived the restart (it is stored in PostgreSQL)');
+      assert.deepEqual(list.json.data.map(account => [account.id, account.name, account.balance]), [['acc-keep', 'Kept', 12.34]]);
     } finally {
       await own.drop();
     }

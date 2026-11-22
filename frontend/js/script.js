@@ -2,9 +2,11 @@ const STORAGE_KEYS = {
   transactions: 'em_transactions',
   accounts: 'em_accounts',
   categories: 'em_categories',
-  settings: 'em_settings',
-  bills: 'em_bills',
-  todos: 'em_todos'
+  // Per user: until login these point at keys nothing is stored under, and
+  // useStorageOf() then appends the user's id (see "Login state" below).
+  settings: 'em_settings:signed-out',
+  bills: 'em_bills:signed-out',
+  todos: 'em_todos:signed-out'
 };
 
 const STORAGE_ERROR = 'Could not save your data. Browser storage may be disabled or full.';
@@ -18,8 +20,9 @@ const DEFAULT_SETTINGS = {
   transactionNotifications: true,
   billReminders: true,
   monthlySummary: true,
-  name: 'Siddharth Jain',
-  email: 'Sid@example.com'
+  // Name and email are not stored here: they come from the logged-in account.
+  name: '',
+  email: ''
 };
 
 const DEFAULT_CATEGORIES = [
@@ -76,7 +79,9 @@ const DATE_FORMATS = ['DD/MM/YYYY', 'MM/DD/YYYY', 'YYYY/MM/DD'];
 // about data that has not been imported into the database yet.
 // ---------------------------------------------------------------------------
 
-const LOCAL_ONLY_KEYS = [STORAGE_KEYS.settings, STORAGE_KEYS.bills, STORAGE_KEYS.todos];
+// These three are kept PER USER: after login their keys get the user's id appended
+// (see useStorageOf), so two people sharing a browser never see each other's.
+const localOnlyKeys = () => [STORAGE_KEYS.settings, STORAGE_KEYS.bills, STORAGE_KEYS.todos];
 
 // The lists each page needs from the API.
 const PAGE_DATA = {
@@ -89,6 +94,9 @@ const PAGE_DATA = {
 };
 
 const store = { accounts: [], categories: [], transactions: [] };
+
+// The logged-in user ({ id, name, email }); null until the server has confirmed the session.
+let currentUser = null;
 
 let settings = getSettings();
 let toastTimer = null;
@@ -181,11 +189,14 @@ function getCategories() {
   return store.categories;
 }
 
+// Before login (no user yet) there are no bills or to-dos, and nothing is written.
 function getBills() {
+  if (!currentUser) return [];
   return loadList(STORAGE_KEYS.bills, [], isValidBill);
 }
 
 function getTodos() {
+  if (!currentUser) return [];
   return loadList(STORAGE_KEYS.todos, [], isValidTodo);
 }
 
@@ -220,6 +231,10 @@ function getSettings() {
   if (!['income', 'expense'].includes(merged.defaultType)) {
     merged.defaultType = DEFAULT_SETTINGS.defaultType;
   }
+
+  // Identity always comes from the account, never from browser storage.
+  merged.name = currentUser ? currentUser.name : '';
+  merged.email = currentUser ? currentUser.email : '';
 
   return merged;
 }
@@ -1449,7 +1464,6 @@ function renderSettingsSummary() {
 }
 
 function initSettings() {
-  const accountForm = document.querySelector('.update-account-form');
   const appearanceForm = document.querySelector('.appearance-change-form');
   const notificationForm = document.querySelector('.notification-settings-form');
   const preferencesForm = document.querySelector('.update-preferences-form');
@@ -1464,28 +1478,7 @@ function initSettings() {
 
   renderSettingsSummary();
 
-  accountForm.addEventListener('submit', event => {
-    event.preventDefault();
-
-    const nameInput = document.getElementById('update-name');
-    const emailInput = document.getElementById('update-email');
-    const name = nameInput.value.trim();
-    const email = emailInput.value.trim();
-
-    if (!name && !email) return showFormMessage(accountForm, 'Enter a new name or email to update.', true);
-    if (email && !emailInput.checkValidity()) return showFormMessage(accountForm, 'Please enter a valid email address.', true);
-
-    const changes = {};
-
-    if (name) changes.name = name;
-    if (email) changes.email = email;
-
-    if (!updateSettings(changes)) return showFormMessage(accountForm, STORAGE_ERROR, true);
-
-    accountForm.reset();
-    renderSettingsSummary();
-    showFormMessage(accountForm, 'Account information updated.', false);
-  });
+  document.getElementById('settings-logout').addEventListener('click', logOut);
 
   appearanceForm.addEventListener('submit', event => {
     event.preventDefault();
@@ -1540,7 +1533,7 @@ function initSettings() {
     }
 
     try {
-      LOCAL_ONLY_KEYS.forEach(key => localStorage.removeItem(key));
+      localOnlyKeys().forEach(key => localStorage.removeItem(key));
     } catch (error) {
       showToast('Could not reset the data.');
       return;
@@ -2343,6 +2336,11 @@ async function startPage() {
 
   pageStarting = true;
 
+  if (!await ensureLoggedIn()) {
+    pageStarting = false;
+    return;
+  }
+
   // Settings works without financial data, so it starts at once.
   const needsData = page !== 'settings';
 
@@ -2396,6 +2394,91 @@ async function startPage() {
   pageStarting = false;
 }
 
+// ---------------------------------------------------------------------------
+// Login state
+// ---------------------------------------------------------------------------
+
+// Points the settings, bills and to-dos at this user's own browser-storage keys.
+function useStorageOf(user) {
+  STORAGE_KEYS.settings = `em_settings:${user.id}`;
+  STORAGE_KEYS.bills = `em_bills:${user.id}`;
+  STORAGE_KEYS.todos = `em_todos:${user.id}`;
+}
+
+// The login page, relative to the current page.
+function loginUrl(reason) {
+  const base = location.pathname.includes('/pages/') ? 'login.html' : 'pages/login.html';
+  return reason ? `${base}?reason=${reason}` : base;
+}
+
+// Leaves the page for the login page. `expired` shows "your session has expired".
+function goToLogin(expired) {
+  location.replace(loginUrl(expired ? 'expired' : ''));
+}
+
+async function logOut() {
+  try {
+    await Api.logout();
+  } catch (error) {
+    // Even if the server cannot be reached, leave: the page must not keep showing the data.
+  }
+  location.replace(loginUrl('loggedout'));
+}
+
+// Adds "name  Log out" to the header, once.
+function renderUserMenu() {
+  const navbar = document.querySelector('.navbar');
+  if (!navbar || document.getElementById('user-menu')) return;
+
+  const menu = document.createElement('div');
+  menu.id = 'user-menu';
+  menu.className = 'user-menu';
+
+  const name = document.createElement('span');
+  name.className = 'user-name';
+  name.textContent = currentUser.name; // textContent: a name can never inject markup
+  name.title = currentUser.email;
+
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'logout-button';
+  button.textContent = 'Log out';
+  button.addEventListener('click', logOut);
+
+  menu.append(name, button);
+  navbar.append(menu);
+}
+
+// Confirms the session with the server before any page shows data. Returns true
+// when the page may continue. A missing or expired session goes to the login
+// page; any other failure shows the usual error banner with a retry button.
+async function ensureLoggedIn() {
+  if (currentUser) return true;
+
+  try {
+    const { user } = await Api.me();
+    currentUser = user;
+  } catch (error) {
+    if (error.status === 401) {
+      goToLogin(false);
+    } else {
+      document.documentElement.classList.remove('data-pending');
+      document.documentElement.classList.add('data-error');
+      setBanner('load-error', errorText(error), {
+        kind: 'error',
+        actions: [{ label: 'Try again', onClick: () => startPage() }]
+      });
+    }
+    return false;
+  }
+
+  useStorageOf(currentUser);
+  settings = getSettings();
+  applyTheme();
+  renderUserMenu();
+  return true;
+}
+
 // Hide financial content from the first moment (this script runs in <head>)
 // until startPage() has decided what to show.
 document.documentElement.classList.add('data-pending');
@@ -2409,6 +2492,10 @@ if (window.matchMedia) {
     }
   });
 }
+
+// If any later request finds the session gone (it expired, or the user logged
+// out in another tab), go to the login page instead of showing errors.
+Api.setUnauthorizedHandler(() => goToLogin(true));
 
 document.addEventListener('DOMContentLoaded', () => {
   initLayout();

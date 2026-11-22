@@ -14,6 +14,9 @@
 const crypto = require('node:crypto');
 const { Client } = require('pg');
 
+// The server refuses to start without a session secret. This one is for tests only.
+process.env.SESSION_SECRET ||= 'test-only-session-secret-0123456789-abcdefghij';
+
 const TEST_URL = process.env.TEST_DATABASE_URL;
 
 function databaseName(url) {

@@ -129,15 +129,17 @@ function readFilters(query, { paging = false } = {}) {
 // category and one account (foreign keys), so the joins never drop rows.
 const FROM_FILTERED = `
   FROM transactions t
-  JOIN categories c ON c.id = t.category_id
-  JOIN accounts a ON a.id = t.account_id
+  JOIN categories c ON c.user_id = t.user_id AND c.id = t.category_id
+  JOIN accounts a ON a.user_id = t.user_id AND a.id = t.account_id
 `;
 
-// Builds { where, params } for the clean filters. `where` is '' or
+// Builds { where, params } for the clean filters. The FIRST condition is always
+// "t.user_id = $1": every list, search, filter, page and total is restricted to
+// the logged-in user's rows before any other filter is applied. `where` is
 // 'WHERE ... AND ...'; its $1, $2, ... match `params`.
-function buildWhere(filters) {
-  const conditions = [];
-  const params = [];
+function buildWhere(userId, filters) {
+  const conditions = ['t.user_id = $1'];
+  const params = [userId];
   const add = (sql, value) => {
     params.push(value);
     conditions.push(sql.replace('?', `$${params.length}`));
@@ -160,7 +162,7 @@ function buildWhere(filters) {
     );
   }
 
-  return { where: conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '', params };
+  return { where: `WHERE ${conditions.join(' AND ')}`, params };
 }
 
 module.exports = { readFilters, buildWhere, FROM_FILTERED, MAX_LIMIT };

@@ -22,6 +22,7 @@ const http = require('node:http');
 const db = require('../db');
 const { createServer } = require('../server');
 const { TEST_URL, createTestSchema } = require('./helpers/pg-test-db');
+const { cookieFetch, uniqueEmail, TEST_PASSWORD } = require('./helpers/auth');
 const { createClient, ApiError } = require('../../frontend/js/api.js');
 
 const FRONTEND = path.join(__dirname, '..', '..', 'frontend');
@@ -54,7 +55,10 @@ before(async () => {
   server = createServer();
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   origin = `http://127.0.0.1:${server.address().port}`;
-  client = createClient((url, options) => fetch(url, options), origin);
+  client = createClient(cookieFetch(), origin);
+  await client.register({
+    name: 'Test User', email: uniqueEmail(), password: TEST_PASSWORD, confirmPassword: TEST_PASSWORD
+  });
 });
 
 after(async () => {
@@ -80,10 +84,17 @@ async function seed() {
 function stubFetch(responder) {
   const calls = [];
   const fetchStub = async (url, options) => {
+    // The client fetches a CSRF token before its first changing request. That
+    // is answered here and kept out of `calls`, which lists the requests under test.
+    if (url.endsWith('/api/auth/csrf')) {
+      fetchStub.csrfCalls += 1;
+      return jsonResponse(200, { ok: true, data: { csrfToken: 'test-token' } });
+    }
     calls.push({ url, options });
     return responder(url, options);
   };
   fetchStub.calls = calls;
+  fetchStub.csrfCalls = 0;
   return fetchStub;
 }
 
@@ -207,6 +218,9 @@ describe('api client against the real server', () => {
     assert.equal(stub.calls[0].options.method, 'GET');
     assert.equal(stub.calls[0].options.body, undefined);
     assert.equal(stub.calls[0].options.headers['Content-Type'], undefined);
+    assert.equal(stub.calls[0].options.headers['X-CSRF-Token'], undefined, 'reading needs no CSRF token');
+    assert.equal(stub.calls[1].options.headers['X-CSRF-Token'], 'test-token', 'changing data sends the CSRF token');
+    assert.equal(stub.csrfCalls, 1, 'the token is fetched once and reused');
     assert.equal(stub.calls[1].options.method, 'POST');
     assert.equal(stub.calls[1].options.headers['Content-Type'], 'application/json');
     assert.deepEqual(JSON.parse(stub.calls[1].options.body), { name: 'A', type: 'cash', balance: 0 });
@@ -521,7 +535,10 @@ describe('legacy browser data detection (read-only)', () => {
 
   test('"reset" is limited to settings, bills and to-dos', () => {
     const app = loadFrontend();
-    assert.deepEqual(plain(app.run('LOCAL_ONLY_KEYS')), ['em_settings', 'em_bills', 'em_todos']);
+    // Before login nothing is stored under these keys; after login they carry the user's id.
+    assert.deepEqual(plain(app.run('localOnlyKeys()')), ['em_settings:signed-out', 'em_bills:signed-out', 'em_todos:signed-out']);
+    app.run("useStorageOf({ id: 'u-1', name: 'A', email: 'a@x.test' })");
+    assert.deepEqual(plain(app.run('localOnlyKeys()')), ['em_settings:u-1', 'em_bills:u-1', 'em_todos:u-1']);
   });
 });
 
@@ -548,7 +565,7 @@ describe('source guards', () => {
     assert.doesNotMatch(SCRIPT_JS, /localStorage\.setItem\([^)]*(transactions|accounts|categories)/);
     const removals = SCRIPT_JS.match(/\blocalStorage\.removeItem\(/g) || [];
     assert.equal(removals.length, 1, 'only the reset button removes anything from localStorage');
-    assert.match(SCRIPT_JS, /LOCAL_ONLY_KEYS\.forEach\(key => localStorage\.removeItem\(key\)\)/);
+    assert.match(SCRIPT_JS, /localOnlyKeys\(\)\.forEach\(key => localStorage\.removeItem\(key\)\)/);
   });
 
   test('all network access goes through api.js', () => {

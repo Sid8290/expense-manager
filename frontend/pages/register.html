@@ -1,0 +1,43 @@
+<!doctype html>
+
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="stylesheet" href="../css/style.css" />
+    <script src="../js/api.js"></script>
+    <script src="../js/auth.js"></script>
+    <title>Register - Expense Manager</title>
+  </head>
+
+  <body data-page="register" class="auth-page">
+    <main class="auth-card">
+      <h1>Expense Manager</h1>
+      <h2>Create an account</h2>
+
+      <form id="register-form" novalidate>
+        <label for="register-name">Name:</label>
+        <input type="text" id="register-name" autocomplete="name" maxlength="80" required />
+
+        <label for="register-email">Email:</label>
+        <input type="email" id="register-email" autocomplete="username" maxlength="254" required />
+
+        <label for="register-password">Password:</label>
+        <input type="password" id="register-password" autocomplete="new-password" maxlength="128" required />
+
+        <label for="register-confirm">Confirm password:</label>
+        <input type="password" id="register-confirm" autocomplete="new-password" maxlength="128" required />
+
+        <p class="form-note">
+          At least 10 characters, with at least one letter and one digit.
+        </p>
+
+        <button type="submit">Register</button>
+
+        <p class="form-message" role="alert"></p>
+      </form>
+
+      <p class="form-note">Already registered? <a href="login.html">Log in</a></p>
+    </main>
+  </body>
+</html>

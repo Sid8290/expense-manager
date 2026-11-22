@@ -11,6 +11,14 @@
 // - A call rejects with an ApiError. Its `message` is always safe to show to
 //   the user: it never contains stack traces, SQL or file paths.
 //
+// Login: the session lives in an HttpOnly cookie that the browser sends by
+// itself (this file never sees it). To change data, every request must also
+// carry the CSRF token the server issued for the session (header X-CSRF-Token).
+// The token is kept in a variable, never in localStorage. A 401 answer on a
+// normal request means the session is gone (expired or logged out elsewhere);
+// the page registers a handler with setUnauthorizedHandler() to send the user to
+// the login page.
+//
 // In a browser this file creates the globals `Api` and `ApiError`. In Node (the
 // automated tests) it exports { createClient, ApiError } instead.
 
@@ -36,7 +44,10 @@
     search: 'Search',
     category: 'Category',
     name: 'Name',
-    balance: 'Balance'
+    balance: 'Balance',
+    email: 'Email',
+    password: 'Password',
+    confirmPassword: 'Confirm password'
   };
 
   class ApiError extends Error {
@@ -50,6 +61,10 @@
       this.details = details;
     }
   }
+
+  // Calls that are allowed to answer 401 without it meaning "your session expired".
+  const AUTH_PATHS = ['/api/auth/login', '/api/auth/register', '/api/auth/logout', '/api/auth/csrf'];
+  const CHANGING_METHODS = ['POST', 'PUT', 'DELETE'];
 
   function networkError(message) {
     return new ApiError({ kind: 'network', message });
@@ -94,12 +109,16 @@
 
   // `fetchImpl` is injectable so the tests can use Node's fetch with a base URL.
   function createClient(fetchImpl, baseUrl = '') {
-    async function request(method, path, body, timeoutMs = REQUEST_TIMEOUT_MS) {
+    let csrfToken = null;
+    let unauthorizedHandler = null;
+
+    // One HTTP exchange. Returns { response, payload }; throws only for network problems.
+    async function exchange(method, path, body, extraHeaders, timeoutMs) {
       if (typeof location !== 'undefined' && location.protocol === 'file:') {
         throw networkError('Open the app through the server (run "npm start", then visit http://127.0.0.1:3000).');
       }
 
-      const options = { method, headers: { Accept: 'application/json' } };
+      const options = { method, headers: { Accept: 'application/json', ...extraHeaders } };
       if (body !== undefined) {
         options.headers['Content-Type'] = 'application/json';
         options.body = JSON.stringify(body);
@@ -124,10 +143,46 @@
         // Not JSON (for example an error page from something in front of the server).
       }
 
-      if (!response.ok || !payload || payload.ok !== true) {
+      return { response, payload };
+    }
+
+    async function fetchCsrfToken() {
+      const { response, payload } = await exchange('GET', '/api/auth/csrf', undefined, {}, REQUEST_TIMEOUT_MS);
+      if (!response.ok || !payload || payload.ok !== true) throw errorFromResponse(response.status, payload);
+      csrfToken = payload.data.csrfToken;
+      return csrfToken;
+    }
+
+    async function request(method, path, body, timeoutMs = REQUEST_TIMEOUT_MS) {
+      const changing = CHANGING_METHODS.includes(method);
+
+      // A changing request that is refused for its CSRF token (for example the
+      // session was renewed in another tab) gets ONE retry with a fresh token.
+      for (let attempt = 0; ; attempt += 1) {
+        const headers = {};
+        if (changing) headers['X-CSRF-Token'] = csrfToken || await fetchCsrfToken();
+
+        const { response, payload } = await exchange(method, path, body, headers, timeoutMs);
+
+        if (response.ok && payload && payload.ok === true) return payload.data;
+
+        const code = payload && payload.error ? payload.error.code : '';
+        if (changing && response.status === 403 && code === 'CSRF_INVALID' && attempt === 0) {
+          csrfToken = null;
+          continue;
+        }
+        if (response.status === 401 && !AUTH_PATHS.includes(path) && unauthorizedHandler) {
+          unauthorizedHandler(code);
+        }
         throw errorFromResponse(response.status, payload);
       }
-      return payload.data;
+    }
+
+    // Login and registration answer with the user and the new session's CSRF token.
+    async function startSession(path, credentials) {
+      const data = await request('POST', path, credentials);
+      csrfToken = data.csrfToken;
+      return data.user;
     }
 
     // "/api/transactions" + "?type=income&search=tea". Empty values are left out.
@@ -144,6 +199,22 @@
 
     return {
       health: () => request('GET', '/api/health'),
+
+      // Accounts of people (see docs/API.md, "Authentication").
+      register: details => startSession('/api/auth/register', details),
+      login: credentials => startSession('/api/auth/login', credentials),
+      logout: async () => {
+        try {
+          await request('POST', '/api/auth/logout', {});
+        } finally {
+          csrfToken = null; // the old token died with the old session
+        }
+      },
+      // Resolves { user } for the logged-in user; rejects with status 401 otherwise.
+      me: () => request('GET', '/api/auth/me'),
+      setUnauthorizedHandler: handler => {
+        unauthorizedHandler = handler;
+      },
 
       // Import of the previous version's data (see docs/API.md). Preview changes
       // nothing. The real import is only sent with an explicit confirm: true.
