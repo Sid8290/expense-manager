@@ -240,7 +240,7 @@ describe('running server', () => {
         assert.equal(response.status, 200);
         assert.equal(response.headers['content-type'], 'text/html; charset=utf-8');
         assert.ok(response.text.includes(`data-page="${pageName}"`));
-        assert.ok(response.text.includes('Expense Manager'));
+        assert.ok(response.text.includes('Personal Finance Management System'));
       });
     }
   });

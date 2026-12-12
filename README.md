@@ -1,195 +1,193 @@
-# Expense Manager
+# Personal Finance Management System
 
-A small expense manager: a plain HTML, CSS and JavaScript frontend served by an **Express** backend that stores accounts, categories and transactions in **PostgreSQL**. Settings, bills and to-do items stay in the browser's `localStorage`.
+A full-stack personal finance application for managing accounts, categories, income and expenses, with server-side summaries, analytics, data import/export, and multi-user authentication. Financial records are stored in PostgreSQL; browser-only preferences, bills, and to-do items remain in `localStorage`.
 
-It is meant to run on your own computer (it listens on `127.0.0.1` only and has no login).
+The repository is named `expense-manager` for continuity with its existing Git history. The application is intended for local development by default and binds to `127.0.0.1` unless `HOST` is explicitly configured. The sidebar and authentication-page headings use the shorter display name “Personal Finance”, while browser page titles use the full product name “Personal Finance Management System”.
 
 ## Features
 
-- **Transactions**: add income and expense transactions (description, type, category, account, amount, date, optional note), view and delete them. Filtering and totals are done **by the server**: search text, type, category and account (the API also supports a date range and paging, see [docs/API.md](docs/API.md)).
-- **Accounts**: cash, bank and online accounts with an initial balance; their balances update with every transaction. Assets, money to receive and money to give are tracked too, with a financial position summary.
-- **Categories**: add and delete income and expense categories. Accounts and categories that transactions use cannot be deleted.
-- **Dashboard**: total income, expense and balance, a 6-month income vs expense chart, the 5 latest transactions, upcoming bills and a to-do list.
-- **Analytics**: this month vs last month, category breakdowns, top expenses and income sources (drawn with HTML, CSS and JavaScript only).
-- **Settings**: theme, currency, date format, default transaction type, notification preferences, and a reset button that clears the browser-stored settings, bills and to-dos (it never deletes database records).
-- **Import and export** (Settings): review records the older, browser-only version left in this browser, download a backup, preview and confirm an import into the database, and download a database export. Nothing in the browser is changed or deleted.
-- **Summary API**: `GET /api/summary` returns exact totals, per-category and per-month sums for any filter.
-- **Moving data from the old SQLite version**: an optional command-line tool (see [below](#moving-data-from-the-old-sqlite-version)).
+- **Dashboard:** income, expenses, account balances, recent transactions, a six-month income-versus-expense chart, upcoming bills, and a to-do list.
+- **Transactions:** create, view, and delete income and expense records; search and filter by type, category, account, and text. The API also supports date-range filtering and pagination, although the current Transactions page does not expose those controls.
+- **Accounts:** cash, bank, online, asset, receivable, and payable accounts with balance and financial-position summaries.
+- **Categories:** separate income and expense categories with safeguards against deleting categories used by transactions.
+- **Analytics:** month comparisons, category breakdowns, top expenses, and income sources.
+- **Authentication:** user registration, login, and logout using Argon2id password hashing and server-managed sessions stored in PostgreSQL.
+- **Authorization:** account, category, transaction, summary, import, and export operations are scoped to the authenticated user. Database ownership constraints provide an additional isolation boundary.
+- **Session and request security:** session regeneration on authentication, HttpOnly and SameSite cookies, CSRF-token checks for state-changing requests, Origin checks, Helmet security headers, and rate limiting on authentication endpoints.
+- **Import and export:** preview and confirm import of records from the earlier browser-only version; download browser backups and a consistent database export.
+- **SQLite migration:** optional, guarded migration tooling for moving data from the earlier SQLite version to PostgreSQL.
 
-Changing the currency only changes the symbol and number format; amounts are not converted. The name, email and password fields in Settings are display only.
+The application does not currently provide profile editing or password-change workflows. Bills, to-dos, and display preferences are browser-local rather than synchronized across devices.
 
 ## Technology
 
-- Frontend: HTML5, CSS3, vanilla JavaScript, `fetch`, Font Awesome icons from a CDN.
-- Backend: Node.js, **Express 5**, **PostgreSQL** through the `pg` driver (parameterized `$1, $2` queries, one transaction per multi-step write, versioned migrations).
-- Tests: Node's built-in test runner against a real PostgreSQL server; an optional Playwright browser check.
-- `node:sqlite` (built into Node.js) is used **only** by the optional migration tool and its tests.
+- **Frontend:** HTML5, CSS3, vanilla JavaScript, Fetch API, and Font Awesome icons from a CDN.
+- **Backend:** Node.js, Express 5, PostgreSQL (`pg`), parameterized SQL, and versioned database migrations.
+- **Authentication/security:** Argon2id, `express-session`, `connect-pg-simple`, `express-rate-limit`, and Helmet.
+- **Testing:** Node.js built-in test runner, a dedicated PostgreSQL test database, and an optional Playwright browser check.
+- **Migration tooling:** Node.js `node:sqlite` is used only by the optional SQLite migration tool and its tests.
 
 ## Project structure
 
-```
+```text
 expense-manager/
 ├── package.json, package-lock.json
-├── .env.example            copy to .env (never commit .env)
+├── .env.example
 ├── backend/
-│   ├── server.js           Express app: /api routes, JSON body handling, static files, startup, shutdown
-│   ├── db.js               pg pool, migrations, query(), runInTransaction(), health status
-│   ├── db-errors.js        maps PostgreSQL constraint errors (SQLSTATE) to API answers
-│   ├── api/                accounts, categories, transactions, summary, importer, exporter,
-│   │                       transaction-filters (query-string filters -> parameterized SQL), validate, common
-│   ├── tools/sqlite-to-postgres.js   optional one-time data migration tool
-│   └── test/               *.test.js, helpers/, browser-check.js
-├── frontend/               index.html, pages/, css/style.css, js/api.js (the only code that calls /api), js/script.js
-└── docs/                   API.md (API reference) and the checkpoint documents (see "Documentation")
+│   ├── server.js
+│   ├── db.js
+│   ├── db-errors.js
+│   ├── api/                 # auth, accounts, categories, transactions, summary, import/export
+│   ├── auth/                # password hashing, sessions, CSRF and security helpers
+│   ├── tools/               # SQLite migration and legacy-data claim tools
+│   └── test/                # API, auth, authorization, database, migration and browser tests
+├── frontend/
+│   ├── index.html
+│   ├── pages/               # accounts, analytics, categories, login, register, settings, transactions
+│   ├── css/style.css
+│   └── js/                  # API client, authentication and application logic
+└── docs/
+    ├── API.md
+    └── *_CHECKPOINT.md      # historical PostgreSQL and development-stage records
 ```
 
 ## Requirements
 
-- **Node.js 22.13 or newer** (developed on 22.22.0; also intended for Node 24).
-- **PostgreSQL 13 or newer** (tested on 16.15). Version 13+ is needed for `trim_scale`, used by the search filter.
-- A web browser. Playwright is needed only for the optional browser check.
+- Node.js **22.13 or newer** (the declared engine range also permits Node.js 24).
+- PostgreSQL **13 or newer**.
+- A modern web browser.
+- Playwright and its Chromium browser only for the optional browser test.
 
-## Setup
+## Local setup
 
-### 1. Create the databases (once)
+### 1. Create separate application and test databases
 
-Choose your own password. Using `psql` (on Windows, run it from the PostgreSQL `bin` folder or the SQL Shell):
+Use your own database password. Example commands (run from a PostgreSQL shell):
 
-```
-psql -U postgres -c "CREATE USER expense_user WITH PASSWORD 'choose-a-password';"
+```powershell
+psql -U postgres -c "CREATE USER expense_user WITH PASSWORD 'choose-a-strong-password';"
 psql -U postgres -c "CREATE DATABASE expense_manager OWNER expense_user;"
 psql -U postgres -c "CREATE DATABASE expense_manager_test OWNER expense_user;"
 ```
 
-`expense_manager` is the app's database. `expense_manager_test` is a **separate** database used only by the automated tests (they create and drop their own temporary schemas in it). The tables are created automatically when the server first starts.
+The application uses `expense_manager`. Automated database tests use only `expense_manager_test`; the test database must be separate from the application database.
 
-### 2. Configure `.env`
+### 2. Configure environment variables
 
+PowerShell:
+
+```powershell
+Copy-Item .env.example .env
 ```
-copy .env.example .env        (Command Prompt / PowerShell)
-cp .env.example .env          (macOS / Linux)
+
+Edit `.env` and set:
+
+- `DATABASE_URL`: connection URL for the application database.
+- `TEST_DATABASE_URL`: connection URL for the separate test database.
+- `SESSION_SECRET`: a unique random secret of at least 32 characters. Generate one with:
+
+```powershell
+node -e "console.log(require('node:crypto').randomBytes(48).toString('base64url'))"
 ```
 
-Open `.env` and replace `CHANGE_ME` with your password. `.env` is ignored by Git; `.env.example` contains placeholders only.
-
-| Variable | Required | Meaning |
-| --- | --- | --- |
-| `DATABASE_URL` | yes, to run the app | `postgres://USER:PASSWORD@HOST:PORT/DATABASE`, e.g. `postgres://expense_user:...@127.0.0.1:5432/expense_manager`. If it is missing, or PostgreSQL cannot be reached, the server prints the reason (never the password) and exits. |
-| `TEST_DATABASE_URL` | yes, to run the database tests | URL of the separate test database. Its name must contain "test" and must differ from `DATABASE_URL`, or the tests refuse to run. |
-| `PORT` | no (3000) | Port to listen on (`0` = any free port). |
-| `HOST` | no (127.0.0.1) | Address to listen on. Keep the default unless you understand the risk: there is no login. |
-
-`FRONTEND_ROOT` and `CHECK_PORT` exist only for the automated tests.
+Optional settings include `HOST`, `PORT`, `SESSION_IDLE_HOURS`, `TRUST_PROXY`, and `NODE_ENV`. Never commit `.env` or paste its contents into chat. `.env.example` contains placeholders only.
 
 ### 3. Install and start
 
-```
-npm install
+```powershell
+npm ci
 npm start
 ```
 
-Open **http://127.0.0.1:3000**. Stop with `Ctrl+C` (the server finishes in-flight requests and closes the database pool first). Use `npm ci` instead of `npm install` for an exact install from the lockfile.
+Open `http://127.0.0.1:3000`. Registering a user creates an authenticated session and redirects to the dashboard; existing users can log in. The server applies database migrations during startup.
 
-To use another port: PowerShell `$env:PORT = 4000; npm start`, Command Prompt `set PORT=4000 && npm start`.
+### 4. Check backend health
 
-### Check that the backend is healthy
-
-```
-Invoke-RestMethod http://127.0.0.1:3000/api/health        (PowerShell)
-curl http://127.0.0.1:3000/api/health                     (curl)
+```powershell
+Invoke-RestMethod http://127.0.0.1:3000/api/health
 ```
 
-```json
-{ "ok": true, "data": { "status": "ok", "server": { "running": true, "uptimeSeconds": 12 },
-  "database": { "ready": true, "engine": "postgresql", "serverVersion": "16.15", "schemaVersion": 2 } } }
-```
+The health endpoint reports application and database readiness without returning connection credentials.
 
-If the database stops being usable, `/api/health` answers HTTP 503 with `"ok": false`. The response never contains connection details.
+## Security and deployment notes
+
+- The default bind address is `127.0.0.1` for local use. Changing `HOST` can expose the service to other machines; deploy only behind HTTPS and a correctly configured reverse proxy.
+- Set `NODE_ENV=production` when serving over HTTPS so secure-cookie and production security behavior is enabled.
+- Keep `SESSION_SECRET` private and unique to each deployment. Rotating it invalidates existing sessions.
+- Configure `TRUST_PROXY` only when the application is actually behind the stated number of trusted reverse proxies.
+- The current rate limiter is process-local. A multi-instance deployment should use a shared rate-limit store.
+- Back up PostgreSQL before running migration or data-maintenance operations. Never point `TEST_DATABASE_URL` at production data.
 
 ## Tests
 
-All database tests run against `TEST_DATABASE_URL` (set in `.env` or the environment). Each test file creates its own temporary schema and drops it afterwards; your real database is never touched.
+All database tests require `TEST_DATABASE_URL` and run against the dedicated test database. They create temporary schemas and must not be pointed at the main application database. The independent `test:quality` checks do not require PostgreSQL.
 
-| Command | What it runs |
-| --- | --- |
-| `npm test` | Everything: database foundation, API, server, frontend data layer, import/export, filters and summary, SQLite migration tool |
-| `npm run test:db` | The database layer (migrations, transactions, error mapping) |
-| `npm run test:import` | Import, preview and export |
-| `npm run test:filters` | Transaction filters, paging and the summary endpoint |
-| `npm run test:migration` | The SQLite-to-PostgreSQL migration tool |
-| `npm run test:browser` | The optional real-browser check (below) |
-
-The graceful-shutdown tests need Linux or macOS (Windows cannot send a signal to a child process) and are skipped on Windows; the symbolic-link tests are skipped where symlinks are not permitted.
-
-### Optional real-browser check
-
-It drives the real pages in headless Chromium against a temporary server and schema:
-
+```powershell
+npm test
+npm run test:db
+npm run test:auth
+npm run test:import
+npm run test:filters
+npm run test:migration
+npm run test:quality
 ```
-npm install --no-save playwright
+
+Optional browser test:
+
+```powershell
 npx playwright install chromium
 npm run test:browser
 ```
 
-## Moving data from the old SQLite version
+The browser suite uses the test database and a real browser. Some environment-specific tests may be skipped on operating systems that do not support the required process or symlink behavior.
 
-Earlier versions of this project stored the data in a SQLite file (`backend/data/expense-manager.db`). If you have one, you can copy it into PostgreSQL once with `backend/tools/sqlite-to-postgres.js`.
+## Moving data from the earlier SQLite version
 
-**Before you start**
+The optional tool at `backend/tools/sqlite-to-postgres.js` migrates a local SQLite database into the PostgreSQL database selected by `DATABASE_URL`.
 
-1. **Back up** the SQLite file (copy it somewhere safe) and the PostgreSQL database (`pg_dump -U expense_user expense_manager > backup.sql`). The tool never changes the SQLite file, but a backup is the right habit.
-2. Stop the old server. Make sure `DATABASE_URL` points at the database you want (the destination).
+1. Back up the SQLite file and PostgreSQL database.
+2. Stop the application.
+3. Preview the migration first (no data is committed):
 
-**Preview first (saves nothing)**
-
-```
+```powershell
 npm run migrate:sqlite -- --source backend\data\expense-manager.db
 ```
 
-It shows the counts (in SQLite, to copy, already there) and runs the real inserts inside a transaction that is then rolled back, so every database rule is checked.
+4. Only after inspecting the preview and confirming the destination, apply it:
 
-**Copy the data**
-
-```
+```powershell
 npm run migrate:sqlite -- --source backend\data\expense-manager.db --apply
 ```
 
-What it guarantees (each point is covered by `npm run test:migration`):
+The tool is designed to avoid overwriting conflicting records and to run the copy in a transaction. Read the script's output and the migration documentation before applying it to valuable data.
 
-- The SQLite file is opened **read-only** and is never modified, created or deleted. `--source` is required; the destination is always `DATABASE_URL`; nothing is assumed.
-- Ids (account ids, category numbers, transaction ids), amounts (exact whole paise), dates, notes and creation times are copied unchanged, and every row is read back and compared, and each account's balance is re-checked, before the transaction is committed.
-- It is **one transaction**: any problem rolls everything back and nothing is left behind.
-- It never overwrites. Records already in PostgreSQL with identical data are skipped, so **running it again changes nothing** ("already migrated"). The same id with different data, or a name already used by another record, is a **conflict**: the whole migration is refused (exit code 2) and nothing is written. The easiest and recommended way is to migrate into an **empty** database.
-- The password is never printed.
+The older browser-only version used `localStorage`; its data can be reviewed and imported through Settings. The browser backup is not the same format as the database export.
 
-Exit codes: `0` done (or nothing to do), `1` error, `2` conflicts. The tool needs the built-in `node:sqlite` module (Node.js 22.13+), which Node may report as experimental; that is why it is the only code that uses it. Source files from other versions (schema version other than 2) are refused rather than guessed at.
+## Claiming data from a pre-authentication database
 
-The browser-only version's data (in `localStorage`) is a different path: use Settings, "Move Data From the Old Version".
+When migration 4 upgrades a database that already contains financial records, those records are assigned to a locked legacy placeholder user. They are not visible to newly registered users until an operator explicitly claims them. After registering the intended owner account, back up the database and preview the transfer:
 
-## API
-
-See [docs/API.md](docs/API.md) for every endpoint, parameter, response and error code. A quick check from PowerShell:
-
-```
-Invoke-RestMethod http://127.0.0.1:3000/api/accounts
-Invoke-RestMethod "http://127.0.0.1:3000/api/summary?type=expense"
+```powershell
+npm run claim-legacy -- --user-email you@example.com
 ```
 
-## Documentation
+Review the counts and destination email in the preview. The target user must be active and have no existing accounts, categories, or transactions. Only after verifying the preview and taking a backup, apply the transfer:
 
-- `docs/API.md`: the API reference (kept in step with the code).
-- `docs/POSTGRES_PART1-4_CHECKPOINT.md`, `docs/POSTGRES_PART5_CHECKPOINT.md`: how and why the PostgreSQL migration was done, step by step.
-- `docs/STAGE1-4_CHECKPOINT.md`, `docs/FINAL_AUDIT_CHECKPOINT.md`: the history of the earlier SQLite-based versions. They describe that earlier design and are kept for reference only.
+```powershell
+npm run claim-legacy -- --user-email you@example.com --apply
+```
+
+The command uses `DATABASE_URL`, not `TEST_DATABASE_URL`. Do not run it against valuable data without a verified backup.
+
+## API documentation
+
+See [docs/API.md](docs/API.md) for endpoint paths, request and response shapes, authentication and CSRF requirements, database schema version 4, and error codes. Authenticated API requests use the `em.sid` session cookie; state-changing requests also require the `X-CSRF-Token` header.
 
 ## Known limitations
 
-- **Local use only.** No authentication, no CORS headers, no `Host` header check; it listens on `127.0.0.1`.
-- **Browser data is per address.** `localStorage` is stored separately for each origin; `http://localhost:3000` and `http://127.0.0.1:3000` differ, and so does data from a `file://` page. Use one address.
-- Bills, to-do items and settings have no API and stay in `localStorage`.
-- The dashboard, analytics page and bell notification still add up the transactions they loaded in the browser; only the Transactions page uses the server-side filters and the summary endpoint.
-- The Transactions page has no date-range inputs (the API supports `from` and `to`), and records cannot be edited in the pages (the API supports `PUT`).
-- Each page loads its data when it opens; changes made in another tab appear after a reload.
-- The browser backup and the database export cannot be re-imported (backup and inspection only).
-- PostgreSQL never rewinds identity counters, so a preview or a rolled-back import can leave gaps in category numbers. Ids stay unique.
-- Case-insensitive search of non-ASCII letters depends on the PostgreSQL database's locale.
-- Font Awesome icons load from a CDN and need an internet connection.
+- Bills, to-do items, and user preferences are local to the browser and are not synchronized across devices.
+- User profile editing and password changes are not currently available in the UI.
+- The dashboard and analytics views calculate some presentation summaries from records loaded by the browser; the Transactions page uses the server-side filters and summary endpoint.
+- The page workflows do not currently expose every capability available in the API (for example, transaction editing and date-range filters).
+- Changes in another browser tab are reflected after the page reloads.
+- Font Awesome icons are loaded from a CDN and require an internet connection.

@@ -140,6 +140,25 @@ textarea {
   color: var(--expense);
 }
 
+/* Skip link: visible on keyboard focus so keyboard users can bypass navigation. */
+.skip-link {
+  position: fixed;
+  top: -4rem;
+  left: var(--spacing-medium);
+  z-index: 1000;
+  padding: var(--spacing-small) var(--spacing-medium);
+  border: 2px solid var(--primary-dark);
+  border-radius: var(--radius-medium);
+  background: var(--surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-hover);
+  font-weight: 700;
+}
+
+.skip-link:focus {
+  top: var(--spacing-medium);
+}
+
 /* Sidebar */
 
 aside {
@@ -588,6 +607,13 @@ textarea:focus-visible,
 summary:focus-visible {
   outline: 3px solid var(--primary-light);
   outline-offset: 2px;
+}
+
+/* The skip link moves focus to the main landmark. Suppress the browser's
+   default full-page outline there; interactive controls retain the styled
+   focus indicator above. */
+main:focus {
+  outline: none;
 }
 
 input:focus-visible,
@@ -1597,4 +1623,16 @@ html.data-error main > :not(header):not(.status-banners) {
   white-space: nowrap;
 
   font-size: var(--font-small);
+}
+
+/* Respect a user's reduced-motion preference. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
