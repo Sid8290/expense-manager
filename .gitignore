@@ -1,23 +1,17 @@
-# OS files
+# Operating-system and editor files
 .DS_Store
 Thumbs.db
-
-# Editor files
 .vscode/
 
-# Dependencies
+# Node.js dependencies
 node_modules/
 
-# Environment variables
+# Environment files and secrets
 .env
 .env.*
 !.env.example
 
-
-# Dependencies
-node_modules/
-
-# SQLite runtime data (never commit the database)
+# Local database files and runtime data
 backend/data/
 *.db
 *.db-journal
@@ -30,7 +24,5 @@ backend/data/
 *.log
 npm-debug.log*
 
-# Environment files / secrets
-.env
-.env.*
-!.env.example
+# Local command output captured for debugging; do not commit it.
+npm-test-output.txt

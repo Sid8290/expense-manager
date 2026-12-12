@@ -18,19 +18,20 @@
     <script src="./js/api.js"></script>
     <script src="./js/script.js"></script>
 
-    <title>Expense Manager</title>
+    <title>Personal Finance Management System</title>
   </head>
 
   <body data-page="dashboard">
+    <a class="skip-link" href="#main-content">Skip to main content</a>
     <aside id="sidebar">
       <nav aria-label="Main navigation">
         <div class="logo">
-          <span>Expense Manager</span>
+          <span>Personal Finance</span>
         </div>
 
         <ul>
           <li>
-            <a href="index.html" class="active">Dashboard</a>
+            <a href="index.html" class="active" aria-current="page">Dashboard</a>
           </li>
 
           <li>
@@ -56,7 +57,7 @@
       </nav>
     </aside>
 
-    <main>
+    <main id="main-content" tabindex="-1">
       <header>
         <div class="header-title">
           <button
